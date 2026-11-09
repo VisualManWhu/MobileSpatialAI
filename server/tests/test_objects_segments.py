@@ -192,3 +192,11 @@ def test_pack_mask_stores_only_the_box_and_roundtrips():
     assert np.array_equal(unpack_mask(pm, 540, 960), m)
     empty = pack_mask(np.zeros((540, 960), bool))
     assert not unpack_mask(empty, 540, 960).any()
+
+
+def test_support_uses_the_local_floor_height():
+    room = Room(0.0, None, [], floor_cells={(0, 20): 0.30})  # the floor is 30 cm higher 20 m down the corridor
+    there = _plain(cube(10, 15, 1010, 20))  # x 0.2..0.6, bottom y 0.30, z 20.2..20.6
+    here = _plain(cube(10, 15, 10, 20))  # same height near the origin: 30 cm above the floor there
+    assert support_of(there, room, []) == "floor"
+    assert support_of(here, room, []) == "none"

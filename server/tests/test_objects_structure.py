@@ -119,3 +119,55 @@ def test_depth_point_cloud_is_float32_and_dedups_across_frames():
     one = depth_point_cloud([depth], np.array([K]), np.array([np.eye(4)]), voxel_m=0.03, stride=1)
     two = depth_point_cloud([depth, depth], np.array([K, K]), np.array([np.eye(4), np.eye(4)]), voxel_m=0.03, stride=1)
     assert one.dtype == np.float32 and len(two) == len(one)  # the same frame twice adds no points
+
+
+# --- real-data findings (A6000 run on the 12 x 24 m office, 2026-11-09) ---
+
+
+def big_room(drift_per_m=0.0, floor=True, seed=0):
+    """12 x 24 m room, ceiling 2.6 m above the floor; the floor (and ceiling) rise by drift_per_m along z,
+    like a long ARCore trajectory whose height drifts."""
+    rng = np.random.default_rng(seed)
+    parts = []
+    x, z = _grid(0.0, 12.0, 0.0, 24.0, step=0.06)
+    if floor:
+        parts.append(np.stack([x, drift_per_m * z, z], 1))
+    parts.append(np.stack([x, 2.6 + drift_per_m * z, z], 1))
+    for z0 in (0.0, 24.0):
+        xx, yy = _grid(0.0, 12.0, 0.0, 2.6, step=0.06)
+        parts.append(np.stack([xx, yy + drift_per_m * z0, np.full_like(xx, z0)], 1))
+    for x0 in (0.0, 12.0):
+        zz, yy = _grid(0.0, 24.0, 0.0, 2.6, step=0.06)
+        parts.append(np.stack([np.full_like(zz, x0), yy + drift_per_m * zz, zz], 1))
+    pts = np.concatenate(parts)
+    return pts + rng.normal(0, 0.01, pts.shape)
+
+
+BIG_CAMS = np.array([[6.0, 1.4, z] for z in np.linspace(2, 22, 11)])
+
+
+def test_large_room_keeps_its_walls():
+    """Every 3 cm horizontal slice through 72 m of wall holds > 2 m2 of points; such slices are not
+    planes and must not swallow the walls (first A6000 run: 0 walls)."""
+    room = fit_room(big_room(), BIG_CAMS, voxel_m=0.06)
+    assert abs(room.floor_y) < 0.05 and abs(room.ceiling_y - 2.6) < 0.05
+    assert len(room.walls) == 4
+    lengths = sorted(round(w.extent[1] - w.extent[0]) for w in room.walls)
+    assert lengths == [12, 12, 24, 24]
+
+
+def test_large_room_without_floor_has_no_floor():
+    room = fit_room(big_room(floor=False), BIG_CAMS, voxel_m=0.06)
+    assert room.floor_y is None and len(room.walls) == 4
+
+
+def test_floor_at_follows_a_drifting_floor():
+    """Over 24 m the reconstructed floor drifted 30 cm; support tests need the local floor height."""
+    room = fit_room(big_room(drift_per_m=0.0125), BIG_CAMS + np.array([0, 0.15, 0]), voxel_m=0.06)
+    near = room.floor_at(np.array([[6.0, 9.9, 1.5]]))[0]
+    far = room.floor_at(np.array([[6.0, 9.9, 22.5]]))[0]
+    assert abs(near - 0.0125 * 1.5) < 0.05 and abs(far - 0.0125 * 22.5) < 0.05
+    assert abs(room.ceiling_at(np.array([[6.0, 0.0, 22.5]]))[0] - (2.6 + 0.0125 * 22.5)) < 0.05
+    # outside the mapped cells -> the global value; no floor -> NaN
+    assert abs(room.floor_at(np.array([[500.0, 0.0, 500.0]]))[0] - room.floor_y) < 1e-9
+    assert np.isnan(Room(None, None, []).floor_at(np.array([[0.0, 0.0, 0.0]]))[0])

@@ -99,12 +99,13 @@ def door_window_ok(seg: Segment, entry: VocabEntry, room: Room) -> bool:
         return False
     l, w, h = seg.size_lwh
     bottom = float(seg.bbox_min[1])
+    floor = None if room.floor_y is None else float(room.floor_at(seg.centre()[None])[0])
     if entry.en == "door":
-        if room.floor_y is None or bottom - room.floor_y >= DOOR_FLOOR_GAP_M:
+        if floor is None or bottom - floor >= DOOR_FLOOR_GAP_M:
             return False
         return 1.8 <= h <= 2.4 and 0.6 <= max(l, w) <= 1.2
     if entry.en == "window":
-        if room.floor_y is not None and bottom - room.floor_y < WINDOW_MIN_SILL_M:
+        if floor is not None and bottom - floor < WINDOW_MIN_SILL_M:
             return False
         return 0.4 <= h <= 2.2
     return False

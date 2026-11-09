@@ -259,6 +259,9 @@ def test_unsure_vlm_drops_the_object(tmp_path, monkeypatch):
     run_objects(job, PROFILES["laptop"], lambda p, m: None)
     j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
     assert "chair" not in {o["label"] for o in j["objects"]}
+    # the log says what the VLM answered and how many asks the run cost
+    log = (job / "log.txt").read_text(encoding="utf-8")
+    assert "['椅子', '不确定']" in log and " 3 asks" in log  # furniture: 2 asks; then tried once as an item
 
 
 def test_merge_module_is_gone():

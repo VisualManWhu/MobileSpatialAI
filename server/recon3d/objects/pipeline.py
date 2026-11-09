@@ -40,6 +40,28 @@ vlm_factory = None  # (device, profile) -> object with ask(images, prompt) -> st
 render_depths_fn = None  # same signature as render_depth.render_depths
 
 
+class _RecordingVlm:
+    """Wraps the VLM: counts asks and remembers the answers since the last take()."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.asks = 0
+        self._answers: list[str] = []
+
+    def ask(self, images, prompt):
+        answer = self.inner.ask(images, prompt)
+        self.asks += 1
+        self._answers.append(answer)
+        return answer
+
+    def take(self) -> list[str]:
+        out, self._answers = self._answers, []
+        return out
+
+    def close(self):
+        self.inner.close()
+
+
 class ModelDownloadFailed(Exception):
     """Detector / tracker / VLM weights could not be downloaded (network); user text set by the worker."""
 
@@ -136,9 +158,15 @@ def _verify_level(level, segs, supports, room, vlm, frames, root, rng, used, log
             if not options:
                 continue
         entry = confirm(seg, support, options, _crops(seg, frames, root), vlm, rng)
+        answers = vlm.take() if hasattr(vlm, "take") else []
         if entry is None:
-            log(f"objects: verify {level} seg{i} ({seg.size_lwh[2]:.2f} m high) -> rejected by VLM")
+            l_, w_, h_ = seg.size_lwh
+            log(
+                f"objects: verify {level} seg{i} ({l_:.2f}x{w_:.2f}x{h_:.2f} m, {support}, {len(seg.frames)} frames, "
+                f"options {[e.zh for e in options]}) -> rejected, answers {answers}"
+            )
             continue
+        log(f"objects: verify {level} seg{i} -> {entry.zh} ({support}, {len(seg.frames)} frames)")
         out.append(Verified(seg, entry, support, confidence_of(seg, entry)))
         used.add(i)
     return out
@@ -220,7 +248,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             used.update(order[MAX_VERIFY_SEGMENTS:])
             log(f"objects: verify budget {MAX_VERIFY_SEGMENTS} of {len(segs)} segments, {len(segs) - MAX_VERIFY_SEGMENTS} skipped")
         try:
-            vlm = _vlm(device, profile)
+            vlm = _RecordingVlm(_vlm(device, profile))
         except DownloadError as e:
             raise ModelDownloadFailed(str(e)) from e
         verified: list[Verified] = []
@@ -232,6 +260,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             on_progress(0.55 + 0.3 * (li + 1) / 3, STAGE_VERIFY)
         before = len(verified)
         verified = harmony_filter(verified, room)
+        asks = vlm.asks
         vlm.close()
         vlm = None
         if tracker is not None:
@@ -240,7 +269,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         counts = {lv: sum(v.entry.level == lv for v in verified) for lv in ("structure", "furniture", "item")}
         log(
             f"objects: verify {len(segs)} segments -> {before} confirmed, {len(verified)} after harmony {counts}, "
-            f"{getattr(vlm, 'asks', '?')} asks, {time.monotonic() - t0:.1f}s"
+            f"{asks} asks, {time.monotonic() - t0:.1f}s"
         )
 
         # --- assignment (0.9 -> 0.97) ---

@@ -250,9 +250,10 @@ def wall_support(seg: Segment, room: Room) -> str | None:
 def support_of(seg: Segment, room: Room, others: list[Segment]) -> str:
     """floor | ceiling | on:<index into others> | wall:<id> | none, in that priority."""
     bottom, top = float(seg.bbox_min[1]), float(seg.bbox_max[1])
-    if room.floor_y is not None and abs(bottom - room.floor_y) < SUPPORT_GAP_M:
+    here = seg.centre()[None]
+    if room.floor_y is not None and abs(bottom - float(room.floor_at(here)[0])) < SUPPORT_GAP_M:
         return "floor"
-    if room.ceiling_y is not None and abs(top - room.ceiling_y) < SUPPORT_GAP_M:
+    if room.ceiling_y is not None and abs(top - float(room.ceiling_at(here)[0])) < SUPPORT_GAP_M:
         return "ceiling"
     cx, cz = seg.centre()[[0, 2]]
     best = None

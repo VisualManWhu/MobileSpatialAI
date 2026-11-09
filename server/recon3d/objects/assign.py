@@ -64,13 +64,13 @@ def assign_structure(
         free &= ~take
 
     if room.floor_y is not None:
-        take = free & (np.abs(p[:, 1] - room.floor_y) < PLANE_BAND_M)
+        take = free & (np.abs(p[:, 1] - room.floor_at(p)) < PLANE_BAND_M)
         out[take] = next_id
         free &= ~take
         created.append(next_id)
         next_id += 1
     if room.ceiling_y is not None:
-        take = free & (np.abs(p[:, 1] - room.ceiling_y) < PLANE_BAND_M)
+        take = free & (np.abs(p[:, 1] - room.ceiling_at(p)) < PLANE_BAND_M)
         out[take] = next_id
         free &= ~take
         created.append(next_id)

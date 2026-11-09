@@ -30,11 +30,38 @@ class Wall:
         }
 
 
+CELL_M = 1.0  # XZ cell of the local floor / ceiling height grids
+
+
 @dataclass(frozen=True)
 class Room:
-    floor_y: float | None
+    floor_y: float | None  # dominant floor height (global)
     ceiling_y: float | None
     walls: list[Wall]
+    # Local heights per CELL_M cell (floor(x / CELL_M), floor(z / CELL_M)): over a long trajectory the
+    # reconstructed floor drifts by decimetres, so "on the floor" must be judged against the floor there.
+    floor_cells: dict | None = None
+    ceiling_cells: dict | None = None
+
+    def _height_at(self, cells: dict | None, default: float | None, p: np.ndarray) -> np.ndarray:
+        p = np.atleast_2d(np.asarray(p, dtype=np.float64))
+        if default is None:
+            return np.full(len(p), np.nan)
+        out = np.full(len(p), float(default))
+        if cells:
+            ix = np.floor(p[:, 0] / CELL_M).astype(np.int64)
+            iz = np.floor(p[:, 2] / CELL_M).astype(np.int64)
+            keys, inverse = np.unique(np.stack([ix, iz], axis=1), axis=0, return_inverse=True)
+            vals = np.array([cells.get((int(a), int(b)), float(default)) for a, b in keys])
+            out = vals[inverse.reshape(-1)]
+        return out
+
+    def floor_at(self, p: np.ndarray) -> np.ndarray:
+        """Floor height under each point (local cell, else the global floor; NaN without a floor)."""
+        return self._height_at(self.floor_cells, self.floor_y, p)
+
+    def ceiling_at(self, p: np.ndarray) -> np.ndarray:
+        return self._height_at(self.ceiling_cells, self.ceiling_y, p)
 
     def wall_distance(self, p: np.ndarray, wall: Wall) -> np.ndarray:
         """Signed distance in metres, positive on the room side of the wall."""
@@ -92,40 +119,59 @@ def depth_point_cloud(depths, Ks_small: np.ndarray, c2w_cv: np.ndarray, voxel_m:
     return _voxel_dedup(np.concatenate(out), voxel_m)
 
 
-def _plane_from_points(p: np.ndarray) -> tuple[np.ndarray, float] | None:
-    n = np.cross(p[1] - p[0], p[2] - p[0])
-    norm = np.linalg.norm(n)
-    if norm < 1e-9:
-        return None
-    n = n / norm
-    return n, float(-n @ p[0])
-
-
-def _horizontal_planes(points: np.ndarray, inlier_m: float, min_count: int) -> list[tuple[float, np.ndarray]]:
-    """Horizontal planes as peaks of the y histogram (poses are gravity-aligned, so the normal is +Y):
-    returns (y, inlier mask) per peak with at least min_count points within ±inlier_m, largest first.
-    Sampling random triplets would need all three on the same plane (p^3): hopeless for a sparse floor."""
-    y = points[:, 1]
+def _height_peak(y: np.ndarray, lo: float | None, hi: float | None, bin_m: float, min_count: float, pick: str) -> float | None:
+    """A horizontal surface as a *peak* of the y histogram inside (lo, hi): the smoothed count (5 bins)
+    must reach min_count and stand at least 3x above the median bin — a slice through the walls of a big
+    room also holds square metres of points, but it is background, not a plane. Among qualifying local
+    maxima `pick` = "lowest" (floor) or "highest" (ceiling). Returns the refined height or None."""
     if len(y) == 0:
-        return []
-    edges = np.arange(y.min() - inlier_m, y.max() + 2 * inlier_m, inlier_m)
+        return None
+    edges = np.arange(y.min() - bin_m, y.max() + 2 * bin_m, bin_m)
+    if len(edges) < 4:
+        return None
     hist, _ = np.histogram(y, bins=edges)
+    smooth = np.convolve(hist, np.ones(5), mode="same")
     centres = (edges[:-1] + edges[1:]) / 2
-    out: list[tuple[float, np.ndarray]] = []
-    taken = np.zeros(len(points), dtype=bool)
-    for b in np.argsort(-hist):
-        if hist[b] * 3 < min_count:  # a plane's inliers spread over ~3 bins
-            break
-        inl = (np.abs(y - centres[b]) < inlier_m) & ~taken
-        if inl.sum() < min_count:
+    background = float(np.median(smooth[smooth > 0])) if np.any(smooth > 0) else 0.0
+    ok = (smooth >= min_count) & (smooth >= 3.0 * background)
+    if lo is not None:
+        ok &= centres > lo
+    if hi is not None:
+        ok &= centres < hi
+    left = np.r_[0, smooth[:-1]]
+    right = np.r_[smooth[1:], 0]
+    peaks = np.nonzero(ok & (smooth >= left) & (smooth >= right))[0]
+    if len(peaks) == 0:
+        return None
+    # ignore side lobes: keep peaks within 40% of the strongest qualifying one
+    strong = peaks[smooth[peaks] >= 0.4 * smooth[peaks].max()]
+    b = strong.min() if pick == "lowest" else strong.max()
+    near = y[np.abs(y - centres[b]) < 2.5 * bin_m]
+    return float(np.median(near)) if len(near) else float(centres[b])
+
+
+def _height_cells(points: np.ndarray, y0: float, band_m: float, bin_m: float, min_pts: int = 30) -> dict:
+    """Local surface height per CELL_M cell: the histogram mode of the points within band_m of y0."""
+    sel = points[np.abs(points[:, 1] - y0) < band_m]
+    cells: dict = {}
+    if len(sel) == 0:
+        return cells
+    ix = np.floor(sel[:, 0] / CELL_M).astype(np.int64)
+    iz = np.floor(sel[:, 2] / CELL_M).astype(np.int64)
+    order = np.lexsort((iz, ix))
+    ix, iz, ys = ix[order], iz[order], sel[order, 1]
+    change = np.nonzero((np.diff(ix) != 0) | (np.diff(iz) != 0))[0] + 1
+    bounds = np.r_[0, change, len(ys)]
+    edges = np.arange(y0 - band_m, y0 + band_m + bin_m, bin_m)
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        if b - a < min_pts:
             continue
-        yy = float(y[inl].mean())
-        inl = (np.abs(y - yy) < inlier_m) & ~taken
-        if inl.sum() < min_count:
-            continue
-        out.append((yy, inl))
-        taken |= inl
-    return out
+        hist, _ = np.histogram(ys[a:b], bins=edges)
+        k = int(np.argmax(np.convolve(hist, np.ones(3), mode="same")))
+        centre = (edges[k] + edges[k + 1]) / 2
+        near = ys[a:b][np.abs(ys[a:b] - centre) < 1.5 * bin_m]
+        cells[(int(ix[a]), int(iz[a]))] = float(np.median(near)) if len(near) else float(centre)
+    return cells
 
 
 def _ransac_vertical(points: np.ndarray, inlier_m: float, iters: int, rng) -> tuple[np.ndarray, float, np.ndarray] | None:
@@ -171,47 +217,49 @@ def fit_room(
     min_floor_area_m2: float = 2.0,
     min_wall_area_m2: float = 1.5,
     inlier_m: float = DEFAULT_INLIER_M,
-    horizontal_deg: float = 5.0,
-    vertical_deg: float = 85.0,
+    wall_inlier_m: float = 0.05,
     merge_deg: float = 10.0,
     merge_dist_m: float = 0.3,
     voxel_m: float = 0.03,
     iters: int = 300,
+    max_walls: int = 24,
+    ransac_points: int = 200_000,
     seed: int = 0,
 ) -> Room:
-    """Floor = lowest horizontal plane with enough area; ceiling = highest horizontal plane above every
-    camera; walls = vertical planes by area, near-coplanar ones merged. Area = inliers x voxel_m^2."""
+    """Floor = lowest strong peak of the height histogram below the cameras, ceiling = highest strong
+    peak above them (each with a local height grid); walls = vertical planes by area, near-coplanar
+    ones merged. Area = inliers x voxel_m^2 (the cloud is voxel-deduplicated at voxel_m)."""
     rng = np.random.default_rng(seed)
     pts = np.asarray(points, dtype=np.float64)
     cams = np.atleast_2d(np.asarray(cam_positions, dtype=np.float64))
-    remaining = pts.copy()
     area_per_pt = voxel_m * voxel_m
+    if len(pts) == 0:
+        return Room(None, None, [])
 
-    # --- horizontal planes ---
-    min_count = int(np.ceil(min_floor_area_m2 / area_per_pt))
-    planes = _horizontal_planes(remaining, inlier_m, min_count)
-    horizontals: list[tuple[float, int]] = [(y, int(inl.sum())) for y, inl in planes]
-    if planes:
-        drop = np.zeros(len(remaining), dtype=bool)
-        for _, inl in planes:
-            drop |= inl
-        remaining = remaining[~drop]
-    floor_y = ceiling_y = None
-    if horizontals:
-        cam_min, cam_max = cams[:, 1].min(), cams[:, 1].max()
-        below = [y for y, _ in horizontals if y < cam_min]
-        above = [y for y, _ in horizontals if y > cam_max]
-        floor_y = min(below) if below else None
-        ceiling_y = max(above) if above else None
+    # --- floor / ceiling ---
+    min_count = min_floor_area_m2 / area_per_pt
+    cam_min, cam_max = float(cams[:, 1].min()), float(cams[:, 1].max())
+    floor_y = _height_peak(pts[:, 1], None, cam_min - 0.3, inlier_m, min_count, "lowest")
+    ceiling_y = _height_peak(pts[:, 1], cam_max + 0.3, None, inlier_m, min_count, "highest")
+    floor_cells = _height_cells(pts, floor_y, 0.4, inlier_m) if floor_y is not None else None
+    ceiling_cells = _height_cells(pts, ceiling_y, 0.4, inlier_m) if ceiling_y is not None else None
+    room0 = Room(floor_y, ceiling_y, [], floor_cells, ceiling_cells)
+    keep = np.ones(len(pts), dtype=bool)
+    if floor_y is not None:
+        keep &= np.abs(pts[:, 1] - room0.floor_at(pts)) > 0.1
+    if ceiling_y is not None:
+        keep &= np.abs(pts[:, 1] - room0.ceiling_at(pts)) > 0.1
+    remaining = pts[keep]
 
-    # --- vertical planes ---
-    walls: list[Wall] = []
+    # --- walls: RANSAC on a subsample, inliers and extent from the full cloud ---
     raw: list[tuple[np.ndarray, float, np.ndarray]] = []
-    while len(remaining) >= 3:
-        fit = _ransac_vertical(remaining, inlier_m, iters, rng)
+    while len(remaining) >= 3 and len(raw) < max_walls:
+        sub = remaining if len(remaining) <= ransac_points else remaining[rng.choice(len(remaining), ransac_points, replace=False)]
+        fit = _ransac_vertical(sub, wall_inlier_m, iters, rng)
         if fit is None:
             break
-        n, d, inl = fit
+        n, d, _ = fit
+        inl = np.abs(remaining @ n + d) < wall_inlier_m
         if inl.sum() * area_per_pt < min_wall_area_m2:
             break
         raw.append((n, d, remaining[inl]))
@@ -230,6 +278,7 @@ def fit_room(
                 break
         else:
             merged.append((n, d, q))
+    walls: list[Wall] = []
     centre = cams.mean(axis=0)
     for wid, (n, d, q) in enumerate(merged, start=1):
         n = n.copy()
@@ -240,5 +289,12 @@ def fit_room(
             n, d = -n, -d
         u = np.array([-n[2], 0.0, n[0]])
         proj_u = q @ u
-        walls.append(Wall(wid, n, d, u, (float(proj_u.min()), float(proj_u.max()), float(q[:, 1].min()), float(q[:, 1].max()))))
-    return Room(floor_y, ceiling_y, walls)
+        y0, y1 = float(q[:, 1].min()), float(q[:, 1].max())
+        # the floor / ceiling bands were cut out before the wall search: a wall that reaches them still does
+        mid = q.mean(axis=0)[None]
+        if floor_y is not None and y0 - float(room0.floor_at(mid)[0]) < 0.25:
+            y0 = min(y0, float(room0.floor_at(mid)[0]))
+        if ceiling_y is not None and float(room0.ceiling_at(mid)[0]) - y1 < 0.25:
+            y1 = max(y1, float(room0.ceiling_at(mid)[0]))
+        walls.append(Wall(wid, n, d, u, (float(proj_u.min()), float(proj_u.max()), y0, y1)))
+    return Room(floor_y, ceiling_y, walls, floor_cells, ceiling_cells)
