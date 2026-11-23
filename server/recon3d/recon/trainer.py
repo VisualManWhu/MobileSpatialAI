@@ -32,6 +32,12 @@ SH_DEGREE_INTERVAL = 1000
 SSIM_LAMBDA = 0.2
 PACKED = True  # packed projection: lower memory; the strategy must be told
 RESET_EVERY = 3000  # opacity reset period (upstream default)
+# Collapse guard: from COLLAPSE_CHECK_FROM on, a scene whose most solid Gaussian is below
+# COLLAPSE_MAX_OPACITY has faded (healthy runs keep thousands above 0.9 from step ~500). Seen with
+# ARCore poses on a close-range capture (lab server, fast mode 11-23): max opacity 0.13 by step
+# 8000, every Gaussian inflated to metre size and the rasteriser's tile table OOMed at 45 GB.
+COLLAPSE_CHECK_FROM = 2000
+COLLAPSE_MAX_OPACITY = 0.3
 POSE_REG = 1e-2  # weight of the per-camera pose-correction penalty
 DEPTH_HUBER_DELTA = 0.1  # metres; ARCore depth noise is 5-20 cm
 
@@ -361,6 +367,26 @@ def _cull_nonfinite(params, optimizers, state) -> int:
     return n
 
 
+class TrainingCollapsed(RuntimeError):
+    """The scene faded (no Gaussian above COLLAPSE_MAX_OPACITY): the poses are too loose for the
+    photometric fit, and carrying on only grows transparent blobs until the GPU runs out of memory."""
+
+    def __init__(self, step: int, max_opacity: float):
+        super().__init__(f"scene collapsed at step {step}: max opacity {max_opacity:.3f} < {COLLAPSE_MAX_OPACITY}")
+        self.step = step
+        self.max_opacity = max_opacity
+
+
+@torch.no_grad()
+def check_collapse(params, step: int) -> None:
+    """Raise TrainingCollapsed when, from COLLAPSE_CHECK_FROM on, no Gaussian is solid any more."""
+    if step < COLLAPSE_CHECK_FROM:
+        return
+    max_opacity = float(torch.sigmoid(params["opacities"].detach()).max())
+    if max_opacity < COLLAPSE_MAX_OPACITY:
+        raise TrainingCollapsed(step, max_opacity)
+
+
 def _cull_huge(params, optimizers, state, max_scale_m: float) -> int:
     """Remove Gaussians whose largest axis (exp(log scale)) exceeds max_scale_m; 0 disables. Returns the count.
 
@@ -661,6 +687,7 @@ def train(
         if step > 0 and step % strategy.refine_every == 0:
             culled += _cull_outside(params, optimizers, rm_state, bounds)
             huge_culled += _cull_huge(params, optimizers, rm_state, profile.max_scale_m)
+            check_collapse(params, step)
         if step in contrib_steps:
             _contrib(step)
         if not mcmc:

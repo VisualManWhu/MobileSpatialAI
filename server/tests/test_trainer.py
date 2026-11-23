@@ -664,3 +664,20 @@ def test_visible_mask_packed_and_unpacked_radii():
     packed = {"radii": torch.tensor([[3, 2], [0, 0], [1, 1]]), "gaussian_ids": torch.tensor([2, 0, 3])}
     assert visible_mask(packed, 4).tolist() == [False, False, True, True]
     assert visible_mask({"radii": torch.tensor([5]), "gaussian_ids": torch.tensor([1])}, 4).tolist() == [False, True, False, False]
+
+
+def test_check_collapse_raises_when_every_gaussian_faded():
+    """Fast mode on the 11-22 capture (lab server, job bb8814b60caa): with ARCore poses the
+    scene faded to max opacity 0.13 by step 8000, every Gaussian inflated to cover thousands of
+    tiles and gsplat's tile-intersection table then OOMed at 45 GB. A faded scene is detected
+    at the refine cadence and raised as TrainingCollapsed with the step and max opacity."""
+    from recon3d.recon.trainer import COLLAPSE_CHECK_FROM, COLLAPSE_MAX_OPACITY, TrainingCollapsed, check_collapse
+
+    faded = {"opacities": torch.logit(torch.full((1000,), COLLAPSE_MAX_OPACITY / 2))}
+    healthy = {"opacities": torch.logit(torch.tensor([0.001] * 999 + [0.95]))}
+    check_collapse(healthy, COLLAPSE_CHECK_FROM)  # one solid Gaussian is enough
+    check_collapse(faded, COLLAPSE_CHECK_FROM - 1)  # too early to judge
+    with pytest.raises(TrainingCollapsed) as exc:
+        check_collapse(faded, COLLAPSE_CHECK_FROM)
+    assert exc.value.step == COLLAPSE_CHECK_FROM
+    assert abs(exc.value.max_opacity - COLLAPSE_MAX_OPACITY / 2) < 1e-6

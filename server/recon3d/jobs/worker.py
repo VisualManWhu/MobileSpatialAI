@@ -19,6 +19,8 @@ ObjectsPipeline = Callable[[Path, OnProgress], int]
 
 OOM_MESSAGE = "显存不足，请降低分辨率或改用服务器"
 GPU_FAULT_MESSAGE = "服务端 GPU 出错，已自动重启，请点重试"
+COLLAPSE_FAST_MESSAGE = "快速模式重建失败：手机位姿精度不足，请改用高精模式"
+COLLAPSE_PRECISE_MESSAGE = "重建失败：位姿精度不足，请放慢移动、多角度环绕后重新拍摄"
 # Exit code the worker uses to kill the whole server after a sticky CUDA fault; the
 # keepalive wrapper restarts it with a fresh CUDA context.
 GPU_FAULT_EXIT_CODE = 3
@@ -44,10 +46,12 @@ def is_cuda_fault(e: BaseException) -> bool:
     return "device-side assert" in msg or "illegal memory access" in msg or "CUDA error" in msg
 
 
-def failure_message(e: BaseException, job_id: str) -> str:
+def failure_message(e: BaseException, job_id: str, mode: str = "fast") -> str:
     """User-facing (Chinese) failure text. Never includes exception text; details go to log.txt."""
     if isinstance(e, CaptureFormatError):
         return e.message_zh
+    if type(e).__name__ == "TrainingCollapsed":  # recon.trainer; matched by name so torch stays unimported
+        return COLLAPSE_PRECISE_MESSAGE if mode == "precise" else COLLAPSE_FAST_MESSAGE
     if is_oom(e):
         return OOM_MESSAGE
     if is_cuda_fault(e):
@@ -134,7 +138,7 @@ class Worker:
             note = self.pipeline(store.job_dir(job_id), status.mode, on_progress)
         except Exception as e:
             store.log(job_id, "pipeline failed:\n" + traceback.format_exc().rstrip())
-            store.update(job_id, state="failed", message=failure_message(e, job_id))
+            store.update(job_id, state="failed", message=failure_message(e, job_id, status.mode))
             self._maybe_gpu_fault(e, job_id)
         else:
             store.update(job_id, state="done", progress=1.0, message=note or "完成")

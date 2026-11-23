@@ -708,3 +708,16 @@ def test_cuda_fault_in_objects_restarts_process(store):
         assert store.get(j).objects_status.message == "服务端 GPU 出错，已自动重启，请点重试"
     finally:
         w.stop()
+
+
+def test_training_collapse_message_depends_on_mode():
+    """A faded scene (trainer.TrainingCollapsed) means the poses were too loose for the
+    photometric fit: in fast mode the user should switch to precise, in precise mode re-capture."""
+    from recon3d.jobs.worker import COLLAPSE_FAST_MESSAGE, COLLAPSE_PRECISE_MESSAGE, failure_message
+    from recon3d.recon.trainer import TrainingCollapsed
+
+    e = TrainingCollapsed(step=7500, max_opacity=0.13)
+    assert failure_message(e, "j", mode="fast") == COLLAPSE_FAST_MESSAGE
+    assert failure_message(e, "j", mode="precise") == COLLAPSE_PRECISE_MESSAGE
+    assert "高精" in COLLAPSE_FAST_MESSAGE
+    assert "log.txt" not in failure_message(e, "j", mode="fast")
