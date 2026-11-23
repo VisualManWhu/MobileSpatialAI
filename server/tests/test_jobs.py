@@ -659,3 +659,52 @@ def test_worker_objects_failure_messages(store, tmp_path):
     assert store.get(job_id).objects_status.message == "模型下载失败，请检查网络"
     assert "hf down" in (store.job_dir(job_id) / "log.txt").read_text(encoding="utf-8")
     assert store.get(job_id).state == "done"  # the scene is untouched by a failed recognition
+
+
+def test_cuda_fault_detection_paths():
+    from recon3d.jobs.worker import is_cuda_fault
+
+    assert is_cuda_fault(RuntimeError("CUDA error: device-side assert triggered"))
+    assert is_cuda_fault(RuntimeError("CUDA error: an illegal memory access was encountered"))
+    assert not is_cuda_fault(RuntimeError("CUDA error: out of memory"))  # OOM is recoverable
+    assert not is_cuda_fault(torch.cuda.OutOfMemoryError())
+    assert not is_cuda_fault(ValueError("shape mismatch"))
+
+
+def test_cuda_fault_marks_failed_then_restarts_process(store):
+    """A device-side assert poisons the CUDA context: the job is marked failed with a
+    GPU-fault message (status on disk first), then the worker asks for a process restart."""
+    fired = []
+
+    def pipe(d, m, p):
+        raise RuntimeError("CUDA error: device-side assert triggered")
+
+    w = Worker(store, pipe, on_gpu_fault=lambda: fired.append(store.get(j).state))
+    w.start()
+    try:
+        j = store.create(io.BytesIO(b"a"))
+        wait_until(lambda: fired)
+        assert fired == ["failed"]
+        assert store.get(j).message == "服务端 GPU 出错，已自动重启，请点重试"
+        assert "sticky CUDA fault" in (store.job_dir(j) / "log.txt").read_text(encoding="utf-8")
+    finally:
+        w.stop()
+
+
+def test_cuda_fault_in_objects_restarts_process(store):
+    fired = []
+
+    def objects(d, p):
+        raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    w = Worker(store, lambda d, m, p: None, objects, on_gpu_fault=lambda: fired.append(True))
+    w.start()
+    try:
+        j = store.create(io.BytesIO(b"a"))
+        wait_until(lambda: store.get(j).state == "done")
+        store.request_objects(j)
+        wait_until(lambda: fired)
+        assert store.get(j).objects_status.state == "failed"
+        assert store.get(j).objects_status.message == "服务端 GPU 出错，已自动重启，请点重试"
+    finally:
+        w.stop()

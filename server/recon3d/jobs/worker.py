@@ -1,6 +1,7 @@
 """Background thread that runs queued jobs one at a time."""
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import traceback
@@ -17,6 +18,10 @@ Pipeline = Callable[[Path, str, OnProgress], str | None]
 ObjectsPipeline = Callable[[Path, OnProgress], int]
 
 OOM_MESSAGE = "显存不足，请降低分辨率或改用服务器"
+GPU_FAULT_MESSAGE = "服务端 GPU 出错，已自动重启，请点重试"
+# Exit code the worker uses to kill the whole server after a sticky CUDA fault; the
+# keepalive wrapper restarts it with a fresh CUDA context.
+GPU_FAULT_EXIT_CODE = 3
 MODEL_DOWNLOAD_MESSAGE = "模型下载失败，请检查网络"
 EXPORT_START = 0.9
 
@@ -29,28 +34,52 @@ def is_oom(e: BaseException) -> bool:
     return "out of memory" in str(e).lower()
 
 
+def is_cuda_fault(e: BaseException) -> bool:
+    """A CUDA error that poisons the process' CUDA context for good (device-side assert,
+    illegal memory access, ...). After one of these every later kernel launch fails, so the
+    only cure is a new process. OOM is recoverable and is not a fault."""
+    if is_oom(e):
+        return False
+    msg = str(e)
+    return "device-side assert" in msg or "illegal memory access" in msg or "CUDA error" in msg
+
+
 def failure_message(e: BaseException, job_id: str) -> str:
     """User-facing (Chinese) failure text. Never includes exception text; details go to log.txt."""
     if isinstance(e, CaptureFormatError):
         return e.message_zh
     if is_oom(e):
         return OOM_MESSAGE
+    if is_cuda_fault(e):
+        return GPU_FAULT_MESSAGE
     return f"重建失败，请重新拍摄后上传；如仍失败，把服务端 data/jobs/{job_id}/log.txt 发给开发者"
 
 
 def objects_failure_message(e: BaseException, job_id: str) -> str:
     if is_oom(e):
         return OOM_MESSAGE
+    if is_cuda_fault(e):
+        return GPU_FAULT_MESSAGE
     if type(e).__name__ == "ModelDownloadFailed":
         return MODEL_DOWNLOAD_MESSAGE
     return f"识别失败，请重试；如仍失败，把服务端 data/jobs/{job_id}/log.txt 发给开发者"
 
 
 class Worker:
-    def __init__(self, store: JobStore, pipeline: Pipeline, objects_pipeline: ObjectsPipeline | None = None):
+    def __init__(
+        self,
+        store: JobStore,
+        pipeline: Pipeline,
+        objects_pipeline: ObjectsPipeline | None = None,
+        on_gpu_fault: Callable[[], None] | None = None,
+    ):
         self.store = store
         self.pipeline = pipeline
         self.objects_pipeline = objects_pipeline
+        # Called after a job failed with a sticky CUDA fault, once its status is on disk.
+        # Default: hard-exit so the keepalive wrapper restarts the server (status.json is
+        # already written, and os._exit skips atexit handlers that would hit CUDA again).
+        self.on_gpu_fault = on_gpu_fault or (lambda: os._exit(GPU_FAULT_EXIT_CODE))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -106,8 +135,14 @@ class Worker:
         except Exception as e:
             store.log(job_id, "pipeline failed:\n" + traceback.format_exc().rstrip())
             store.update(job_id, state="failed", message=failure_message(e, job_id))
+            self._maybe_gpu_fault(e, job_id)
         else:
             store.update(job_id, state="done", progress=1.0, message=note or "完成")
+
+    def _maybe_gpu_fault(self, e: BaseException, job_id: str) -> None:
+        if is_cuda_fault(e):
+            self.store.log(job_id, "sticky CUDA fault: restarting the server process")
+            self.on_gpu_fault()
 
     def _run_objects(self, job_id: str) -> None:
         store = self.store
@@ -131,5 +166,6 @@ class Worker:
         except Exception as e:
             store.log(job_id, "objects pipeline failed:\n" + traceback.format_exc().rstrip())
             store.update_objects(job_id, state="failed", message=objects_failure_message(e, job_id))
+            self._maybe_gpu_fault(e, job_id)
         else:
             store.update_objects(job_id, state="done", progress=1.0, message="完成", count=int(count))
