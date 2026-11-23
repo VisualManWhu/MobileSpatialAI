@@ -595,3 +595,72 @@ def test_unknown_strategy_rejected():
     ts = TrainingSet(images=torch.zeros(1, 4, 4, 3), K=torch.eye(3)[None], c2w=torch.eye(4)[None], depths=[None])
     with pytest.raises(ValueError, match="未知的训练策略"):
         train(ts, dataclasses.replace(PROFILES["laptop"], strategy="foo"), on_progress=lambda p: None, device="cpu")
+
+
+def test_cull_nonfinite_removes_nan_and_inf_gaussians():
+    """One Gaussian whose parameters blew up to NaN poisons MCMC's relocation sampling
+    (torch.multinomial device-side assert, lab server 11-20); it must go before the strategy runs."""
+    from recon3d.recon.trainer import _cull_nonfinite
+
+    n = 5
+    params = torch.nn.ParameterDict({
+        "means": torch.nn.Parameter(torch.zeros(n, 3)),
+        "scales": torch.nn.Parameter(torch.full((n, 3), -3.0)),
+        "quats": torch.nn.Parameter(torch.tensor([[1.0, 0, 0, 0]] * n)),
+        "opacities": torch.nn.Parameter(torch.zeros(n)),
+        "sh0": torch.nn.Parameter(torch.zeros(n, 1, 3)),
+        "shN": torch.nn.Parameter(torch.zeros(n, 3, 3)),
+    })
+    with torch.no_grad():
+        params["means"][1, 0] = float("nan")
+        params["scales"][3, 2] = float("inf")
+        params["opacities"][4] = float("nan")
+    opts = {k: torch.optim.Adam([v]) for k, v in params.items()}
+    assert _cull_nonfinite(params, opts, {}) == 3
+    assert len(params["means"]) == 2
+    assert all(torch.isfinite(v).all() for v in params.values())
+    assert _cull_nonfinite(params, opts, {}) == 0  # nothing left to remove, params untouched
+
+
+def test_scene_scale_capped_for_long_trajectories():
+    """A 140 m walk gave scene_scale ≈ 84 m, i.e. 27× a room's means lr and MCMC noise; that
+    threw Gaussians tens of metres per step and produced NaNs. gsplat's lr/noise constants were
+    tuned for normalised scenes of a few units, so the scale that feeds them is capped."""
+    from recon3d.recon.trainer import SCENE_SCALE_MAX_M, _scene_scale
+
+    def c2w_line(length_m: float, n: int = 50) -> torch.Tensor:
+        c2w = torch.eye(4).repeat(n, 1, 1)
+        c2w[:, 2, 3] = torch.linspace(0, length_m, n)
+        return c2w
+
+    assert _scene_scale(c2w_line(4.0)) == pytest.approx(2.0 * 1.1)  # a room: unchanged
+    assert _scene_scale(c2w_line(140.0)) == SCENE_SCALE_MAX_M
+    assert SCENE_SCALE_MAX_M == 10.0
+
+
+def test_reg_loss_only_over_visible_gaussians():
+    """The regularisers act on every Gaussian every step while the image only pulls on the ones
+    the current frame sees. Along a 140 m walk a Gaussian is in view ~3 % of the steps, and with
+    Adam the always-on pull wins: every opacity sank below 0.15 by step 1500 (lab server 11-20).
+    Restricting the regulariser to the frame's visible Gaussians keeps the two forces paired."""
+    params = {
+        "opacities": torch.tensor([0.0, 0.0, 10.0, 10.0]),  # sigmoid: 0.5, 0.5, ~1, ~1
+        "scales": torch.log(torch.tensor([[1.0] * 3, [1.0] * 3, [3.0] * 3, [3.0] * 3])),
+    }
+    everyone = reg_loss(params, 0.01, 0.01)
+    assert torch.isclose(everyone, torch.tensor(0.01 * 0.75 + 0.01 * 2.0), atol=1e-6)
+    visible = torch.tensor([True, True, False, False])
+    assert torch.isclose(reg_loss(params, 0.01, 0.01, visible), torch.tensor(0.01 * 0.5 + 0.01 * 1.0), atol=1e-6)
+    assert reg_loss(params, 0.01, 0.01, torch.zeros(4, dtype=torch.bool)).item() == 0.0  # nothing in view
+
+
+def test_visible_mask_packed_and_unpacked_radii():
+    from recon3d.recon.trainer import visible_mask
+
+    # unpacked: radii [C, N] or [C, N, 2]; any positive radius in any camera means visible
+    assert visible_mask({"radii": torch.tensor([[3, 0, 0, 0], [0, 0, 1, 0]])}, 4).tolist() == [True, False, True, False]
+    assert visible_mask({"radii": torch.tensor([[[3, 2], [0, 0], [0, 1], [0, 0]]])}, 4).tolist() == [True, False, True, False]
+    # packed (gsplat packed=True): only projected Gaussians listed, indexed by gaussian_ids
+    packed = {"radii": torch.tensor([[3, 2], [0, 0], [1, 1]]), "gaussian_ids": torch.tensor([2, 0, 3])}
+    assert visible_mask(packed, 4).tolist() == [False, False, True, True]
+    assert visible_mask({"radii": torch.tensor([5]), "gaussian_ids": torch.tensor([1])}, 4).tolist() == [False, True, False, False]

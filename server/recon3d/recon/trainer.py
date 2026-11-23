@@ -190,9 +190,38 @@ def _depth_loss_usable(ts: TrainingSet, i: int, H: int, W: int) -> bool:
     )
 
 
-def reg_loss(params, opacity_reg: float, scale_reg: float) -> torch.Tensor:
-    """Opacity and scale regularisers: opacity_reg * mean(sigmoid(opacity logits)) + scale_reg * mean(exp(log scales))."""
+def visible_mask(info: dict, n: int) -> torch.Tensor:
+    """Bool [n]: which Gaussians the rendered camera(s) see, from gsplat's rasterization info.
+
+    Packed projection (our PACKED=True) lists only the projected Gaussians: radii [nnz] or
+    [nnz, 2] with their indices in gaussian_ids. Unpacked (gaussian_ids None) radii are [C, N] or
+    [C, N, 2]; a Gaussian is visible when any camera gave it a positive radius.
+    """
+    radii = info["radii"]
+    if radii.shape[-1] == 2 and radii.dim() >= 2:
+        radii = radii.amax(dim=-1)
+    ids = info.get("gaussian_ids")
+    if ids is not None:
+        mask = torch.zeros(n, dtype=torch.bool, device=radii.device)
+        mask[ids[radii > 0]] = True
+        return mask
+    return (radii > 0).any(dim=0)
+
+
+def reg_loss(params, opacity_reg: float, scale_reg: float, visible: torch.Tensor | None = None) -> torch.Tensor:
+    """Opacity and scale regularisers: opacity_reg * mean(sigmoid(opacity logits)) + scale_reg * mean(exp(log scales)).
+
+    With visible (bool [N]), the means run over the visible Gaussians only. The image loss only
+    pulls on the Gaussians the current frame sees, so a regulariser over all of them is unopposed
+    for the rest; with Adam that always-on pull wins however small its weight. In a room every
+    Gaussian is seen often enough; along a long trajectory (a 140 m walk: ~3 % of the frames) the
+    whole scene faded to transparency within 1500 steps. 0 when nothing is visible.
+    """
     total = torch.zeros((), device=params["opacities"].device)
+    if visible is not None:
+        if not bool(visible.any()):
+            return total
+        params = {"opacities": params["opacities"][visible], "scales": params["scales"][visible]}
     if opacity_reg:
         total = total + opacity_reg * torch.sigmoid(params["opacities"]).mean()
     if scale_reg:
@@ -223,9 +252,17 @@ def _knn_mean_sq_dist(xyz: np.ndarray, k: int = 3) -> np.ndarray:
     return (d[:, 1:] ** 2).mean(axis=1).astype(np.float32)
 
 
+# Upper bound on the scene scale that feeds the means lr and the MCMC position noise. gsplat's
+# constants (1.6e-4 * scale, noise_lr * lr) were tuned for normalised scenes of a few units; a
+# 140 m walk (lab server, 11-20) gave 84 m, i.e. 27x a room's step sizes, and the noise threw
+# low-opacity Gaussians tens of metres per step until some blew up to NaN. Geometry along a long
+# trajectory is still room-sized locally, so the step sizes should not grow with its length.
+SCENE_SCALE_MAX_M = 10.0
+
+
 def _scene_scale(c2w: torch.Tensor) -> float:
     centers = c2w[:, :3, 3]
-    return float((centers - centers.mean(0)).norm(dim=1).max()) * 1.1
+    return min(float((centers - centers.mean(0)).norm(dim=1).max()) * 1.1, SCENE_SCALE_MAX_M)
 
 
 def _init_params(
@@ -304,6 +341,23 @@ def _cull_outside(params, optimizers, state, bounds: SceneBounds | None) -> int:
     if bounds is None or not bounds.enabled:
         return 0
     n, _ = _remove_masked(params, optimizers, state, ~bounds.keep(params["means"]), keep=False)
+    return n
+
+
+@torch.no_grad()
+def _cull_nonfinite(params, optimizers, state) -> int:
+    """Remove Gaussians with a NaN/inf in any parameter; returns the count.
+
+    One blown-up Gaussian is enough to break the strategy: MCMC's relocation samples live
+    Gaussians by opacity with torch.multinomial, and a NaN weight is a CUDA device-side assert that
+    poisons the whole process. Checked every step, before the strategy runs.
+    """
+    bad = torch.zeros(len(params["means"]), dtype=torch.bool, device=params["means"].device)
+    for v in params.values():
+        bad |= ~torch.isfinite(v.reshape(len(bad), -1)).all(dim=1)
+    if not bad.any():
+        return 0
+    n, _ = _remove_masked(params, optimizers, state, bad, keep=False)
     return n
 
 
@@ -419,6 +473,7 @@ def train(
     )
     culled = 0
     huge_culled = 0
+    nonfinite_culled = 0
     use_contrib = profile.contrib_min_views > 0 or profile.contrib_min_px > 0
     contrib_steps = {iters // 2, 3 * iters // 4} if use_contrib else set()
     pruned: list[Splats] = []
@@ -581,7 +636,7 @@ def train(
                 loss = loss + w * ml
                 mono_used += 1
         if profile.opacity_reg or profile.scale_reg:
-            loss = loss + reg_loss(params, profile.opacity_reg, profile.scale_reg)
+            loss = loss + reg_loss(params, profile.opacity_reg, profile.scale_reg, visible_mask(info, len(params["means"])))
         loss.backward()
         if pose_opt is not None:
             pose_opt.step()
@@ -595,6 +650,7 @@ def train(
             opt.step()
             opt.zero_grad(set_to_none=True)
         means_sched.step()
+        nonfinite_culled += _cull_nonfinite(params, optimizers, rm_state)
         # The strategy keeps running at the cap so pruning continues. Default strategy: growth
         # past the cap is trimmed (lowest opacity first) by _enforce_cap below; MCMC caps itself.
         if mcmc:
@@ -630,6 +686,8 @@ def train(
     huge_culled += _cull_huge(params, optimizers, rm_state, profile.max_scale_m)
     if profile.max_scale_m > 0:
         log.info("超大高斯裁剪（最长轴 > %.2f m）：训练中共移除 %d 个", profile.max_scale_m, huge_culled)
+    if nonfinite_culled:
+        log.warning("参数出现 NaN/inf 的高斯：训练中共移除 %d 个（场景尺度 %.1f m）", nonfinite_culled, scene_scale)
     if profile.sor_sigma > 0:
         n, removed = _prune_sor(params, optimizers, rm_state, profile.sor_sigma, keep=pruned_out is not None)
         if removed is not None:
