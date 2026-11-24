@@ -107,6 +107,14 @@ Tailscale 地址（形如 `100.x.y.z`）。
 2. 手机装 Tailscale App 并登录同一账号。
 3. 手机 App 设置里把服务器地址改为 `http://<服务器的 Tailscale 地址>:8765`，打开「查看 3D」前先在手机浏览器试
    `http://<地址>:8765/api/v1/health`。
-4. 让服务常驻：按第 4 步的 tmux 方式启动即可；服务器重启后要重新 `tmux` + `run.sh`。
+4. 让服务常驻：用守护脚本 `~/recon3d-logs/keepalive.sh`（进程退出就自动拉起，日志在 `~/recon3d-logs/server.log`）。
+   工作站重启后不会自动启动，登录后手动执行一次：
+
+   ```bash
+   nohup setsid bash ~/recon3d-logs/keepalive.sh server > ~/recon3d-logs/keepalive.log 2>&1 < /dev/null &
+   curl http://127.0.0.1:8765/api/v1/health   # 几十秒后应返回版本和 GPU 名
+   ```
+
+   停服务：`pkill -f keepalive.sh; pkill -f recon3d-server`（先停守护脚本，否则会被拉起）。
 - （仅供开发者调试）能登录服务器所在网络的电脑上，可以用命令行直接上传一个已取出的拍摄包：
   `curl -F capture=@cap.zip http://<服务器地址>:8765/api/v1/jobs`。这样生成的结果不会自动回到手机 App 里，普通使用不要走这条路。
