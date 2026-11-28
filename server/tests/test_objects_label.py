@@ -248,3 +248,14 @@ def test_flat_desk_top_is_judged_at_its_height_above_the_floor():
     book, _ = _inst(2, [0.0, 0.73, 0.0], [0.3, 0.76, 0.2])
     assert candidates_for(book, Vote({"book": 3.0}, 5), floor_y=0.0)[0].en == "book"
     assert [e.en for e in candidates_for(book, Vote({"desk": 3.0}, 5), floor_y=0.0)] == []  # 0.3 m slab: desk needs l >= 0.8
+
+
+def test_window_gate_falls_back_to_slab_shape_when_walls_are_not_trusted():
+    room = _room()
+    win, pw = _inst(1, [0.0, 0.9, 0.0], [1.2, 2.0, 0.08], n=600)  # thin vertical slab, sill at 0.9 m, not on any fitted wall
+    assert not label.door_window_ok(win, pw, entry("window"), room)  # trusted walls: must be in one
+    assert label.door_window_ok(win, pw, entry("window"), room, walls_trusted=False)
+    box, pb = _inst(2, [0.0, 0.9, 0.0], [1.2, 2.0, 0.6], n=600)  # 0.6 m thick: a cabinet, not a window
+    assert not label.door_window_ok(box, pb, entry("window"), room, walls_trusted=False)
+    low, pl = _inst(3, [0.0, 0.0, 0.0], [1.2, 1.1, 0.08], n=600)  # on the floor: not a window
+    assert not label.door_window_ok(low, pl, entry("window"), room, walls_trusted=False)

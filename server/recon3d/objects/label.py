@@ -288,10 +288,20 @@ def support_of(inst: Instance, pts: np.ndarray, room: Room, furniture: list[Inst
     return "none"
 
 
-def door_window_ok(inst: Instance, pts: np.ndarray, entry: VocabEntry, room: Room) -> bool:
-    """Geometric gate for the structure classes: in a wall, door on the floor, window off the floor."""
-    frac, _ = wall_fraction(pts, room)
-    if frac < WALL_SLAB_FRACTION:
+SLAB_MAX_THICKNESS_M = 0.25
+
+
+def door_window_ok(inst: Instance, pts: np.ndarray, entry: VocabEntry, room: Room, walls_trusted: bool = True) -> bool:
+    """Geometric gate for the structure classes: in a wall, door on the floor, window off the floor.
+    When the fitted walls are not trusted (an office whose partitions fooled the fit) "in a wall" is
+    replaced by the slab's own shape: a thin vertical surface (lab run 11-28: four VLM-confirmed
+    windows were dropped only because the room had one trusted wall)."""
+    l, w, h = inst.size_lwh
+    if walls_trusted:
+        frac, _ = wall_fraction(pts, room)
+        if frac < WALL_SLAB_FRACTION:
+            return False
+    elif w > SLAB_MAX_THICKNESS_M or h < 0.4:
         return False
     l, w, h = inst.size_lwh
     bottom = float(inst.bbox_min[1])
@@ -411,7 +421,7 @@ def label_instances(
     for c in chosen:
         pts = means[c.inst.gaussian_idx]
         if c.entry.level == "structure":
-            if not door_window_ok(c.inst, pts, c.entry, room):
+            if not door_window_ok(c.inst, pts, c.entry, room, walls_trusted=enforce_walls):
                 say(f"inst {c.inst.cid}: {c.entry.zh} fails the wall geometry, dropped")
                 continue
             frac, wid = wall_fraction(pts, room)
