@@ -103,7 +103,7 @@ v3：**身份在 3D 里定**。在训好的高斯上再学一个实例嵌入，�
   - 删除 `track.py`、`segments.py`、`detect.py`、`render_depth.py`、`verify.py`（提示词和和谐检查并入 `label.py`）。
   - 沿用 `vocab.py`（加一列 `concept`：给 SAM 3 的英文短语，默认等于 `en`）、`thumbs.py`、`relations.py`、`table.py`。
 - `Profile`：`objects_detector`、`objects_sam` 删除；新增 `objects_segmenter = "facebook/sam3"`、`objects_keyframes = 200`、`objects_embed_steps = 3000`；`objects_vlm` 改为 `Qwen/Qwen3-VL-8B-Instruct`（server）/ `Qwen/Qwen3-VL-4B-Instruct` 4-bit（laptop）。laptop 档位：关键帧 80、训练 1500 步、模型串行加载；能跑通链路，质量不作承诺。
-- **依赖**：SAM 3 需要 `transformers >= 5`（当前 4.57，`pyproject` 锁 `<5`）。v3 删掉 SAM 2 和 Grounding DINO 的代码后，服务端对 transformers 的用法只剩 SAM 3、Qwen3-VL 和 Depth Anything V2，三者都在 5.x 里；升级在**第一个任务**里做并跑通现有测试。`scikit-learn >= 1.3`（HDBSCAN）加入依赖。
+- **依赖（独立的视觉子进程）**：SAM 3 要 `transformers >= 5`，而 5.x 要 Python ≥ 3.11、torch ≥ 2.6；服务端主环境被 gsplat 的预编译轮子锁在 Python 3.10 + torch 2.4.1（gsplat 官方索引只有 pt20–pt24 的 cp310 轮子，工作站没有 nvcc 不能自己编）。因此 SAM 3 和 Qwen3-VL 放进**独立的子环境** `server/vision/`（Python 3.12、torch 2.8 cu128、transformers ≥ 5.12，uv 管理，`install.sh` 一并同步），主进程在识别任务开始时拉起子进程 `recon3d-vision`，stdin/stdout 走 JSON 行协议（`masks` / `ask` / `quit`），图像和掩码标签图经任务工作目录的文件交换，任务结束即退出释放显存。主环境里不再有物体识别对 transformers 的用法（Depth Anything 仍在主环境，不动）。嵌入训练、聚类、投票留在主环境（要用 gsplat）。主环境新增 `scikit-learn >= 1.3`（HDBSCAN）。
 - **权重**：`facebook/sam3` 是 gated，需用户在 Hugging Face 上同意许可，服务器上 `huggingface-cli login` 一次；`predownload_models.sh server` 增加 SAM 3 和 Qwen3-VL-8B（约 20 GB）。`docs/setup/02-server-lab.md` 写明。
 - **显存**：SAM 3 ≈ 4 GB、Qwen3-VL-8B ≈ 17 GB、嵌入训练 ≈ 3 GB（含渲染）、聚类在 CPU。三者可同时常驻；`objects_resident_min_free_gb` 规则保留（不足 30 GB 空闲时串行加载）。跑完全部释放。
 - 失败文案不变：显存不足 / 模型下载失败 / 识别失败。新增一条：SAM 3 权重未授权 → "模型未授权，请在服务器上登录 Hugging Face 并同意 SAM 3 许可"。
@@ -141,5 +141,6 @@ v3：**身份在 3D 里定**。在训好的高斯上再学一个实例嵌入，�
 
 - **SAM 3 对小物件的召回**：1008 px 下手机、鼠标可能漏。备选：物品层概念在 2× 放大的中心裁剪上再跑一遍（只对家具簇的上表面区域）。先按不做验收，不够再加。
 - **嵌入不收敛 / 簇边界糊**：先看 `RECON3D_DUMP_OBJECTS` 导出的簇；调 δ、`min_cluster_size`；最坏情况加大维度到 32、步数到 5000（仍在预算内）。
-- **transformers 5 升级破坏 Depth Anything**：第一个任务就升，`test_mono_depth` 的 GPU 用例必须过，否则把单目深度固定到 4.57 的实现（它只用 `AutoModelForDepthEstimation`，5.x 兼容的概率很高）。
+- **两套 torch 共用一张卡**：子进程常驻时 SAM 3 + Qwen3-VL ≈ 21 GB，主进程嵌入训练 ≈ 3 GB，合计远低于 48 GB；重建和识别在 worker 单队列里串行，不会同时跑。子进程异常退出或协议超时 → 主进程按"识别失败"处理并把子进程 stderr 写进 `log.txt`。
+- **SAM 3 在 transformers 里的最低版本**：文档从 v5.12 起有 `sam3` 页面，子环境锁 `>= 5.12`；第一个任务用真机验证一次图像模式的接口（`Sam3Model` / `Sam3Processor` / `post_process_instance_segmentation`），接口若有出入以实测为准、改封装不改设计。
 - **HDBSCAN 在 30 万 × 16 维上的耗时**：sklearn 实现约 20–60 s；超预算换 `fast_hdbscan` 或先 k-means 到 2000 中心再 HDBSCAN。
