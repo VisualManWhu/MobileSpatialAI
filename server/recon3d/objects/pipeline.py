@@ -145,7 +145,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         hits = cluster_mod.mask_hits(means, keyframes, viewmats, Ks_t, visible_in)
         cand = cluster_mod.candidate_mask(opac, hits)
         on_progress(0.78, STAGE_CLUSTER)
-        labels = cluster_mod.cluster_embeddings(feat_np, cand, min_cluster_size=CLUSTER_MIN_SIZE, max_fit=CLUSTER_MAX_FIT)
+        labels = cluster_mod.cluster_embeddings(feat_np, cand, positions=means, min_cluster_size=CLUSTER_MIN_SIZE, max_fit=CLUSTER_MAX_FIT)
         n_raw = int(labels.max())
         labels = cluster_mod.split_disconnected(means, labels, min_part=CLUSTER_MIN_SIZE)
         n_split = int(labels.max())

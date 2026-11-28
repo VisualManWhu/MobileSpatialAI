@@ -178,3 +178,15 @@ def test_cluster_thresholds_scale_with_the_subsample():
     found = sorted(set(labels[labels > 0]))
     assert found == [1, 2]
     assert (labels[truth == 2] > 0).mean() > 0.9
+
+
+def test_positions_separate_identical_embeddings_far_apart():
+    """Two desks never seen together get the same embedding; 3 m apart they must still be two clusters."""
+    rng = np.random.default_rng(11)
+    feat = np.concatenate([np.full((400, 16), 2.0) + rng.normal(0, 0.05, (400, 16)) for _ in range(2)]).astype(np.float32)
+    pos = np.concatenate([rng.normal(0, 0.1, (400, 3)), rng.normal(0, 0.1, (400, 3)) + np.array([3.0, 0, 0])]).astype(np.float32)
+    cand = np.ones(800, bool)
+    one = cluster_embeddings(feat, cand, min_cluster_size=100, min_samples=10)
+    assert len(set(one[one > 0])) == 1
+    two = cluster_embeddings(feat, cand, positions=pos, min_cluster_size=100, min_samples=10)
+    assert len(set(two[two > 0])) == 2 and two[0] != two[400]

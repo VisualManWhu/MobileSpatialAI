@@ -21,6 +21,7 @@ MIN_CLUSTER_SIZE = 300
 MIN_SAMPLES = 20
 MAX_FIT = 300_000
 ASSIGN_RADIUS = PUSH_MARGIN / 2
+POS_WEIGHT = 1.0  # metres -> feature units; one margin per metre
 SPLIT_VOXEL_M = 0.05
 SPLIT_GAP_M = 0.3
 SPLIT_MIN_PART = 300
@@ -82,6 +83,8 @@ def cluster_embeddings(
     feat: np.ndarray,
     cand: np.ndarray,
     *,
+    positions: np.ndarray | None = None,
+    pos_weight: float = POS_WEIGHT,
     min_cluster_size: int = MIN_CLUSTER_SIZE,
     min_samples: int = MIN_SAMPLES,
     max_fit: int = MAX_FIT,
@@ -89,10 +92,17 @@ def cluster_embeddings(
     seed: int = 0,
 ) -> np.ndarray:
     """[N] int64 labels, 0 = background, 1..k = clusters (largest first). HDBSCAN is fitted on at most
-    max_fit candidates; the remaining candidates join the nearest cluster centre within assign_radius."""
+    max_fit candidates; the remaining candidates join the nearest cluster centre within assign_radius.
+
+    With `positions`, the clustering space is [feature, pos_weight x metres]: the in-frame contrastive
+    loss only pushes apart objects that share a keyframe, so two desks on opposite sides of a room can
+    end up with the same embedding (lab run 11-28: one 49k-Gaussian cluster spanning 7.7 m); their
+    distance in space separates them, while touching objects still rely on the embedding."""
     from sklearn.cluster import HDBSCAN
 
     feat = np.asarray(feat, dtype=np.float32)
+    if positions is not None:
+        feat = np.concatenate([feat, np.asarray(positions, dtype=np.float32) * pos_weight], axis=1)
     cand = np.asarray(cand, bool)
     labels = np.zeros(len(feat), np.int64)
     idx = np.nonzero(cand)[0]
