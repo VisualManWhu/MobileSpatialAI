@@ -117,6 +117,9 @@ class ObjectsStatus:
     progress: float = 0.0
     message: str = ""
     count: int = 0
+    # Epoch seconds of the last transition to "done": the phone compares it with the table it holds
+    # and downloads again without re-running recognition (v3.1: tables change when the server code does).
+    updated_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -288,6 +291,8 @@ class JobStore:
             new_objects = {**asdict(old.objects_status), **fields}
             if new_objects["state"] not in OBJECTS_STATES:
                 raise ValueError(new_objects["state"])
+            if new_objects["state"] == "done" and old.objects_status.state != "done":
+                new_objects["updated_at"] = time.time()
             new = JobStatus(**{**asdict(old), "objects": new_objects})
             self._write(new)
         if new.objects["state"] != old.objects_status.state:

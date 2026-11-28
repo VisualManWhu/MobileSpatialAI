@@ -4,6 +4,7 @@ import android.util.Log
 import dev.recon3d.net.Api
 import dev.recon3d.net.ApiClient
 import dev.recon3d.net.ApiException
+import dev.recon3d.net.ObjectsStatus
 import dev.recon3d.rooms.CaptureRecord
 import dev.recon3d.rooms.RoomRepository
 import kotlinx.coroutines.CancellationException
@@ -70,12 +71,31 @@ class ObjectsViewModel(
         track(roomId, captureId, jobId)
     }
 
-    /** Re-enters polling for a record left `queued` / `running` (screen entry, app start). */
+    /**
+     * Screen entry / app start: re-enters polling for a record left `queued` / `running`; for a record
+     * whose table is `done` (or that never fetched one) it asks the server once and, when the server's
+     * table is newer than ours (`objects.updated_at`), downloads it without re-running recognition.
+     * Network trouble here is silent: the table we have stays.
+     */
     fun resume(roomId: String, captureId: String) {
         val rec = repo.capture(roomId, captureId)
-        if (rec.objectsState !in ACTIVE) return
-        val jobId = rec.jobId ?: run { fail(roomId, captureId, MSG_OBJECTS_NO_JOB); return }
-        launchOnce(roomId, captureId) { track(roomId, captureId, jobId) }
+        val jobId = rec.jobId
+        if (rec.objectsState in ACTIVE) {
+            if (jobId == null) { fail(roomId, captureId, MSG_OBJECTS_NO_JOB); return }
+            launchOnce(roomId, captureId) { track(roomId, captureId, jobId) }
+            return
+        }
+        if (jobId == null) return
+        launchOnce(roomId, captureId) {
+            val objects = try {
+                api.job(jobId).objects
+            } catch (e: ApiException) {
+                return@launchOnce
+            }
+            if (objects.state == "done" && objects.updatedAt > rec.objectsUpdatedAt) {
+                download(roomId, captureId, jobId, objects)
+            }
+        }
     }
 
     private suspend fun track(roomId: String, captureId: String, jobId: String) {
@@ -99,28 +119,7 @@ class ObjectsViewModel(
             errors = 0
             when (objects.state) {
                 "done" -> {
-                    repo.editCapture(roomId, captureId) {
-                        it.copy(objectsState = "running", objectsProgress = 1f, objectsMessage = MSG_DOWNLOADING)
-                    }
-                    val dir = File(scenesDir, "$roomId/$captureId")
-                    val zip = File(dir, "objects.zip")
-                    api.downloadObjects(jobId, zip)
-                    val finalDir = File(dir, "objects")
-                    try {
-                        unpack(zip, finalDir) // scope runs on a background dispatcher already
-                    } catch (e: Exception) {
-                        log("objects.zip unusable for $roomId/$captureId", e)
-                        fail(roomId, captureId, MSG_OBJECTS_BAD_ZIP)
-                        return
-                    } finally {
-                        zip.delete()
-                    }
-                    repo.editCapture(roomId, captureId) {
-                        it.copy(
-                            objectsState = "done", objectsProgress = 1f, objectsMessage = null,
-                            objectsCount = objects.count, objectsPath = finalDir.path, objectsVersion = it.objectsVersion + 1,
-                        )
-                    }
+                    download(roomId, captureId, jobId, objects)
                     return
                 }
                 "failed" -> {
@@ -137,6 +136,33 @@ class ObjectsViewModel(
                 }
             }
             delay(poll)
+        }
+    }
+
+    /** Fetches and unpacks the server's `done` table; the record is `done` only once it is in place. */
+    private suspend fun download(roomId: String, captureId: String, jobId: String, objects: ObjectsStatus) {
+        repo.editCapture(roomId, captureId) {
+            it.copy(objectsState = "running", objectsProgress = 1f, objectsMessage = MSG_DOWNLOADING)
+        }
+        val dir = File(scenesDir, "$roomId/$captureId")
+        val zip = File(dir, "objects.zip")
+        api.downloadObjects(jobId, zip)
+        val finalDir = File(dir, "objects")
+        try {
+            unpack(zip, finalDir) // scope runs on a background dispatcher already
+        } catch (e: Exception) {
+            log("objects.zip unusable for $roomId/$captureId", e)
+            fail(roomId, captureId, MSG_OBJECTS_BAD_ZIP)
+            return
+        } finally {
+            zip.delete()
+        }
+        repo.editCapture(roomId, captureId) {
+            it.copy(
+                objectsState = "done", objectsProgress = 1f, objectsMessage = null,
+                objectsCount = objects.count, objectsPath = finalDir.path, objectsVersion = it.objectsVersion + 1,
+                objectsUpdatedAt = objects.updatedAt,
+            )
         }
     }
 

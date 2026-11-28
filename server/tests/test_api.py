@@ -50,7 +50,7 @@ def test_api_upload_status_download(client):
     s = client.get(f"/api/v1/jobs/{jid}").json()
     assert s == {
         "job_id": jid, "state": "done", "progress": 1.0, "message": s["message"], "mode": "fast",
-        "objects": {"state": "none", "progress": 0.0, "message": "", "count": 0},
+        "objects": {"state": "none", "progress": 0.0, "message": "", "count": 0, "updated_at": 0.0},
         "capture_id": None,
     }
     r = client.get(f"/api/v1/jobs/{jid}/scene.splat")
@@ -520,7 +520,7 @@ def test_objects_endpoints(tmp_path):
     with TestClient(app) as client:
         job_id = _done_job_via_client(client)
         r = client.get(f"/api/v1/jobs/{job_id}")
-        assert r.json()["objects"] == {"state": "none", "progress": 0.0, "message": "", "count": 0}
+        assert r.json()["objects"] == {"state": "none", "progress": 0.0, "message": "", "count": 0, "updated_at": 0.0}
         assert client.get(f"/api/v1/jobs/{job_id}/objects.zip").status_code == 404
         r = client.post(f"/api/v1/jobs/{job_id}/objects")
         assert r.status_code == 202 and r.json()["objects"]["state"] == "queued"

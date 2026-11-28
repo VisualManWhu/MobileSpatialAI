@@ -56,7 +56,8 @@ multipart 表单，字段 `capture` 为拍摄包 zip（见 capture-format.md）�
 - `mode`: `fast` | `precise`（老任务的 status.json 没有该字段时按 `fast`）。
 - `objects`: 物体识别（第二期）状态块，`GET /jobs` 的每行里也有。`state`: `none`（没跑过）| `queued` | `running` | `done` | `failed`；
   `progress` 0..1（结构 0→0.10，分割 →0.40，嵌入 →0.70，归类 →0.90，确认 →1.0）；`message` 运行中为 `识别物体 (结构)` / `(分割)` / `(嵌入)` / `(归类)` / `(确认)`，
-  失败时为原因（`显存不足，请降低分辨率或改用服务器`、`模型下载失败，请检查网络`、`SAM 3 权重不存在，请把 sam3.pt 放到服务器的 checkpoints/sam3/ 下`、`识别失败，请重试；…`）；`count` 完成后的物体数。
+  失败时为原因（`显存不足，请降低分辨率或改用服务器`、`模型下载失败，请检查网络`、`SAM 3 权重不存在，请把 sam3.pt 放到服务器的 checkpoints/sam3/ 下`、`识别失败，请重试；…`）；`count` 完成后的物体数；`updated_at` 最近一次变为 `done` 的时间（epoch 秒，老任务为 0）。
+  手机进入查看器时若服务端的 `updated_at` 比本地表新，直接重新下载 `objects.zip`，不重跑识别。
   服务重启时 `queued` / `running` 的识别回到 `queued` 自动续跑；任务本身的 `state` 不受识别影响。
 
 任务不存在：`404`，`{"detail":"任务不存在"}`。

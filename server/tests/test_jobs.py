@@ -579,7 +579,7 @@ def _done_job(store, tmp_path):
 
 def test_request_objects_queues_and_reports(store, tmp_path):
     job_id = _done_job(store, tmp_path)
-    assert store.get(job_id).objects == {"state": "none", "progress": 0.0, "message": "", "count": 0}
+    assert store.get(job_id).objects == {"state": "none", "progress": 0.0, "message": "", "count": 0, "updated_at": 0.0}
     store.request_objects(job_id)
     assert store.queue.get_nowait() == ("objects", job_id)
     assert store.get(job_id).objects_status.state == "queued"
@@ -721,3 +721,21 @@ def test_training_collapse_message_depends_on_mode():
     assert failure_message(e, "j", mode="precise") == COLLAPSE_PRECISE_MESSAGE
     assert "高精" in COLLAPSE_FAST_MESSAGE
     assert "log.txt" not in failure_message(e, "j", mode="fast")
+
+
+def test_objects_done_stamps_updated_at(store, tmp_path):
+    """The phone re-downloads a table when the server's objects.updated_at is newer than what it has."""
+    job_id = _done_job(store, tmp_path)
+    assert store.get(job_id).objects_status.updated_at == 0.0
+    store.request_objects(job_id)
+    store.update_objects(job_id, state="running", progress=0.5, message="识别物体")
+    assert store.get(job_id).objects_status.updated_at == 0.0
+    store.update_objects(job_id, state="done", progress=1.0, message="完成", count=3)
+    t1 = store.get(job_id).objects_status.updated_at
+    assert t1 > 1.7e9
+    store.update_objects(job_id, state="done", count=3)  # no transition: unchanged
+    assert store.get(job_id).objects_status.updated_at == t1
+    store.request_objects(job_id)
+    store.update_objects(job_id, state="done", progress=1.0, message="完成", count=4)
+    assert store.get(job_id).objects_status.updated_at >= t1
+    assert store.get(job_id).objects["updated_at"] == store.get(job_id).objects_status.updated_at  # in the API dict

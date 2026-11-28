@@ -71,6 +71,8 @@ data class CaptureRecord(
     val objectsPath: String? = null,
     /** Bumped every time a new table is unpacked into [objectsPath] (the path itself never changes). */
     val objectsVersion: Int = 0,
+    /** Server-side `objects.updated_at` of the table in [objectsPath]; a newer one on the server is fetched on viewer entry. */
+    val objectsUpdatedAt: Double = 0.0,
 )
 
 /**

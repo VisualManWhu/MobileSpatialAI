@@ -32,6 +32,8 @@ data class ObjectsStatus(
     val progress: Float = 0f,
     val message: String = "",
     val count: Int = 0,
+    /** Epoch seconds of the last `done`; 0 on servers that predate it. Newer than ours = re-download. */
+    @SerialName("updated_at") val updatedAt: Double = 0.0,
 )
 
 /** `POST /api/v1/jobs/{id}/objects` 202 body. */

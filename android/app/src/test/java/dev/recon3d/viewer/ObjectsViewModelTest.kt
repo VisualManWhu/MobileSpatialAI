@@ -206,3 +206,78 @@ class ObjectsViewModelTest {
         assertFalse(objectsMenuOffersRerun(base, hasTable = false))
     }
 }
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ObjectsRefreshOnEntryTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private val api = FakeApi()
+    private lateinit var repo: RoomRepository
+    private lateinit var scenesDir: File
+    private lateinit var room: String
+    private val cap = "cap-20261107-120000-000"
+
+    @Before fun setUp() {
+        repo = RoomRepository(tmp.root)
+        scenesDir = File(tmp.root, "rooms")
+        room = repo.createRoom("办公室").id
+        val scene = File(scenesDir, "$room/$cap/scene.splat").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(64)) }
+        repo.addCapture(room, CaptureRecord(id = cap, zipPath = "", jobId = "j", state = "done", scenePath = scene.path))
+    }
+
+    private fun TestScope.vm() = ObjectsViewModel(api, repo, scenesDir, poll = 3.seconds, scope = this)
+    private fun rec() = repo.capture(room, cap)
+
+    private fun zipWith(count: Int): ByteArray {
+        val json = """{"version":3,"job_id":"j","frames_used":2,"gaussians":2,"objects":[""" +
+            (1..count).joinToString(",") {
+                """{"id":$it,"label":"chair","label_zh":"椅子","score":0.7,"views":2,"center":[0,0,0],
+                   "bbox":{"min":[0,0,0],"max":[1,1,1]},"gaussian_count":1,"thumb":"thumbs/$it.jpg"}"""
+            } + """],"relations":[]}"""
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { z ->
+            z.putNextEntry(ZipEntry("objects.json")); z.write(json.toByteArray()); z.closeEntry()
+            z.putNextEntry(ZipEntry("objects.bin")); z.write(byteArrayOf(1, 0, 0, 0)); z.closeEntry()
+        }
+        return out.toByteArray()
+    }
+
+    /** The server re-ran recognition on its own (new code): entering the viewer fetches the newer table. */
+    @Test fun entryDownloadsANewerServerTableWithoutRerunning() = runTest {
+        val vm = vm()
+        api.objectsZip = zipWith(1)
+        api.objectsStatuses.add(ObjectsStatus("done", 1f, "完成", 1, updatedAt = 100.0))
+        vm.start(room, cap); advanceUntilIdle()
+        assertEquals(1, rec().objectsCount)
+        assertEquals(100.0, rec().objectsUpdatedAt, 0.0)
+        val version = rec().objectsVersion
+        // same table on the server: nothing happens
+        api.objectsStatuses.add(ObjectsStatus("done", 1f, "完成", 1, updatedAt = 100.0))
+        vm.resume(room, cap); advanceUntilIdle()
+        assertEquals(version, rec().objectsVersion)
+        // newer table: downloaded on entry, no POST
+        api.objectsZip = zipWith(41)
+        api.objectsStatuses.add(ObjectsStatus("done", 1f, "完成", 41, updatedAt = 200.0))
+        vm.resume(room, cap); advanceUntilIdle()
+        assertEquals(listOf("j"), api.requestObjectsCalls)
+        assertEquals(41, rec().objectsCount)
+        assertEquals(version + 1, rec().objectsVersion)
+        assertEquals(200.0, rec().objectsUpdatedAt, 0.0)
+        assertEquals("done", rec().objectsState)
+    }
+
+    /** A record that never fetched a table also picks one up on entry; network trouble is silent. */
+    @Test fun entryIsSilentOnNetworkTroubleAndFetchesForARecordWithoutTable() = runTest {
+        val vm = vm()
+        api.jobThrow = ApiException("连不上计算端，请检查 Wi-Fi 和地址")
+        vm.resume(room, cap); advanceUntilIdle()
+        assertEquals("none", rec().objectsState)
+        assertNull(rec().objectsPath)
+        api.objectsZip = zipWith(2)
+        api.objectsStatuses.add(ObjectsStatus("done", 1f, "完成", 2, updatedAt = 50.0))
+        vm.resume(room, cap); advanceUntilIdle()
+        assertEquals("done", rec().objectsState)
+        assertEquals(2, rec().objectsCount)
+        assertTrue(api.requestObjectsCalls.isEmpty())
+    }
+}
