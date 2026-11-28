@@ -120,8 +120,21 @@ def size_ok(entry: VocabEntry, size_lwh: tuple[float, float, float], tol: float 
     return entry.h_min - tol <= h <= entry.h_max + tol and entry.l_min - tol <= longest <= entry.l_max + tol
 
 
-def candidates_for(inst: Instance, v: Vote, top: int = TOP_K, size_tol_m: float = SIZE_TOL_M) -> list[VocabEntry]:
-    """Voted vocabulary entries, best score first, that pass the size gate; at most `top`."""
+SLAB_MAX_H = 0.2  # an instance this flat is a top surface seen from above (desk, table, bed)
+
+
+def candidates_for(inst: Instance, v: Vote, top: int = TOP_K, size_tol_m: float = SIZE_TOL_M, floor_y: float | None = None) -> list[VocabEntry]:
+    """Voted vocabulary entries, best score first, that pass the size gate; at most `top`.
+
+    A flat instance (height < SLAB_MAX_H) is usually the visible top of a piece of furniture whose
+    legs and sides never became surface points (lab run 11-28: every desk came out as a 1.06 x 0.5 x
+    0.05 m slab). With the floor known it is also judged at its height above the floor."""
+    l, w, h = inst.size_lwh
+    alt = None
+    if floor_y is not None and h < SLAB_MAX_H:
+        above = float(inst.bbox_max[1]) - floor_y
+        if above > h + 0.1:
+            alt = (l, w, above)
     scored: list[tuple[float, VocabEntry]] = []
     seen: set[str] = set()
     for concept, score in sorted(v.concept_scores.items(), key=lambda kv: -kv[1]):
@@ -129,7 +142,7 @@ def candidates_for(inst: Instance, v: Vote, top: int = TOP_K, size_tol_m: float 
             if e.en in seen:
                 continue
             seen.add(e.en)
-            if size_ok(e, inst.size_lwh, size_tol_m):
+            if size_ok(e, inst.size_lwh, size_tol_m) or (alt is not None and e.level == "furniture" and size_ok(e, alt, size_tol_m)):
                 scored.append((score, e))
     scored.sort(key=lambda t: -t[0])
     return [e for _, e in scored[:top]]
@@ -378,7 +391,7 @@ def label_instances(
         if v.views < MIN_VIEWS:
             say(f"inst {inst.cid}: {v.views} matched views, dropped")
             continue
-        options = candidates_for(inst, v)
+        options = candidates_for(inst, v, floor_y=None if room.floor_y is None else float(room.floor_at(inst.center[None])[0]))
         l, w, h = inst.size_lwh
         if not options:
             say(f"inst {inst.cid} ({l:.2f}x{w:.2f}x{h:.2f} m, {v.views} views): no candidate passes the size gate; votes {dict(sorted(v.concept_scores.items(), key=lambda kv: -kv[1])[:3])}")

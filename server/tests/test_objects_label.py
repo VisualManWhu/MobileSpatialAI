@@ -236,3 +236,15 @@ def test_mask_match_accepts_sparse_projection_of_a_dense_surface_and_rejects_the
     assert not mask_match(_rect(10, 20, 10, 20), sam)  # a quarter of the mask: coverage too low
     assert not mask_match(_rect(25, 45, 30, 60), sam)  # mostly outside: precision too low
     assert mask_match(sam, sam)
+
+
+def test_flat_desk_top_is_judged_at_its_height_above_the_floor():
+    top, _ = _inst(1, [0.0, 0.70, 0.0], [1.2, 0.75, 0.6])  # a 1.2 x 0.6 m slab 5 cm thick at 0.75 m
+    v = Vote({"desk": 10.0, "table": 8.0}, 12)
+    assert candidates_for(top, v) == []  # 5 cm tall: no desk
+    names = [e.en for e in candidates_for(top, v, floor_y=0.0)]
+    assert names[:2] == ["desk", "table"]
+    # an item-level slab is not promoted (a book is not a desk)
+    book, _ = _inst(2, [0.0, 0.73, 0.0], [0.3, 0.76, 0.2])
+    assert candidates_for(book, Vote({"book": 3.0}, 5), floor_y=0.0)[0].en == "book"
+    assert [e.en for e in candidates_for(book, Vote({"desk": 3.0}, 5), floor_y=0.0)] == []  # 0.3 m slab: desk needs l >= 0.8
