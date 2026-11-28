@@ -1,7 +1,7 @@
 import numpy as np
 
 from recon3d.objects import structure
-from recon3d.objects.structure import Room, Wall, depth_point_cloud, fit_room
+from recon3d.objects.structure import Room, Wall, fit_room
 
 # A 4 x 5 m room, floor y = 0, ceiling y = 2.6; cameras at y = 1.4 inside.
 X0, X1, Z0, Z1, CEIL = -2.0, 2.0, -2.5, 2.5, 2.6
@@ -71,20 +71,6 @@ def test_wall_distance_is_signed_metres():
     assert abs(d[0] - 0.5) < 0.05 and abs(d[1] + 0.2) < 0.05
 
 
-def test_depth_point_cloud_backprojects():
-    h, w = 54, 96
-    depth = np.full((h, w), 2.0, dtype=np.float32)
-    depth[:5] = 0  # no surface on the top rows
-    K = np.array([[80.0, 0, w / 2], [0, 80.0, h / 2], [0, 0, 1]])
-    c2w = np.eye(4)
-    c2w[:3, 3] = [1.0, 2.0, 3.0]
-    pts = depth_point_cloud([depth], np.array([K]), np.array([c2w]), voxel_m=0.03, stride=1)
-    assert pts.shape[1] == 3 and 0 < len(pts) < h * w
-    assert np.allclose(pts[:, 2], 3.0 + 2.0, atol=0.03)  # camera +Z = depth, translated by c2w
-    coarse = depth_point_cloud([depth], np.array([K]), np.array([c2w]), voxel_m=0.3, stride=1)
-    assert len(coarse) < len(pts)
-
-
 def test_module_constants():
     assert structure.DEFAULT_INLIER_M == 0.03
 
@@ -110,15 +96,6 @@ def test_inside_xz_only_counts_walls_the_point_faces():
     p = np.array([[-1.0, 1.0, 1.0], [-1.0, 1.0, -2.0], [5.0, 1.0, 0.0]])
     # behind the short wall within its extent -> out; behind its plane but past its end -> in; behind the far wall -> out
     assert room.inside_xz(p, 0.3).tolist() == [False, True, False]
-
-
-def test_depth_point_cloud_is_float32_and_dedups_across_frames():
-    h, w = 54, 96
-    depth = np.full((h, w), 2.0, dtype=np.float32)
-    K = np.array([[80.0, 0, w / 2], [0, 80.0, h / 2], [0, 0, 1]])
-    one = depth_point_cloud([depth], np.array([K]), np.array([np.eye(4)]), voxel_m=0.03, stride=1)
-    two = depth_point_cloud([depth, depth], np.array([K, K]), np.array([np.eye(4), np.eye(4)]), voxel_m=0.03, stride=1)
-    assert one.dtype == np.float32 and len(two) == len(one)  # the same frame twice adds no points
 
 
 # --- real-data findings (A6000 run on the 12 x 24 m office, 2026-11-09) ---

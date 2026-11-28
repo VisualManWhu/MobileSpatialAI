@@ -1,131 +1,58 @@
-"""capture.zip + scene.ply/scene.splat -> objects.zip, v2 (spec 2026-11-08 §4):
-structure (planes) -> tracking (identity) -> verification (size/support + VLM) -> voxel assignment."""
+"""capture.zip + scene.ply -> objects.zip, v3 (spec 2026-11-28 §3):
+structure on the Gaussian centres -> SAM 3 keyframe masks (vision sidecar) -> per-Gaussian instance
+embedding -> HDBSCAN instances -> concept votes + size gate + one VLM ask -> structure assignment."""
 from __future__ import annotations
 
-import random
+import os
 import shutil
 import time
 import traceback
 from pathlib import Path
 
 import numpy as np
+import torch
 from PIL import Image
 
 from recon3d.capture.poses import gl_to_cv_c2w
 from recon3d.config import Profile
 from recon3d.jobs.pipeline import OnProgress, _log
 from recon3d.objects import assign as assign_mod
+from recon3d.objects import cluster as cluster_mod
+from recon3d.objects import embed as embed_mod
+from recon3d.objects import label as label_mod
+from recon3d.objects import vocab
+from recon3d.objects.masks import KeyframeMasks, run_masks, select_keyframes
 from recon3d.objects.relations import compute_relations
-from recon3d.objects.render_depth import read_splat_positions
-from recon3d.objects.segments import Segment, merge_segments, support_of, track_to_segment, wall_support
-from recon3d.objects.structure import Room, Wall, depth_point_cloud, fit_room
+from recon3d.objects.structure import Room, Wall, fit_room, gaussian_points
 from recon3d.objects.table import ObjectRecord, write_objects
 from recon3d.objects.thumbs import crop_thumbnail
-from recon3d.objects.verify import Verified, candidate_entries, confidence_of, confirm, door_window_ok, harmony_filter
+from recon3d.objects.vision_client import VisionClient
 
 STAGE_STRUCTURE = "识别物体 (结构)"
-STAGE_TRACK = "识别物体 (跟踪)"
-STAGE_VERIFY = "识别物体 (确认)"
-STAGE_ASSIGN = "识别物体 (归属)"
-DEPTH_SCALE = 0.5
-CROP_PAD = 0.2
-# VLM budget: only the MAX_VERIFY_SEGMENTS longest-tracked segments are put to the VLM (each costs up
-# to 2 asks per level); the rest are dropped and counted in the log.
-MAX_VERIFY_SEGMENTS = 150
+STAGE_MASKS = "识别物体 (分割)"
+STAGE_EMBED = "识别物体 (嵌入)"
+STAGE_CLUSTER = "识别物体 (归类)"
+STAGE_LABEL = "识别物体 (确认)"
 STRUCTURE_ZH = {"floor": "地面", "ceiling": "天花板", "wall": "墙面"}
+LEVEL_ORDER = {"structure": 0, "furniture": 1, "item": 2}
+CLUSTER_MIN_SIZE = cluster_mod.MIN_CLUSTER_SIZE
+DUMP_ENV = "RECON3D_DUMP_OBJECTS"
 
-# Injection points for tests (the real ones import torch / transformers lazily).
-tracker_factory = None  # (device, profile) -> object with run(paths, mask_hw, on_frame) -> list[Track], close()
-vlm_factory = None  # (device, profile) -> object with ask(images, prompt) -> str, close()
-render_depths_fn = None  # same signature as render_depth.render_depths
-
-
-class _RecordingVlm:
-    """Wraps the VLM: counts asks and remembers the answers since the last take()."""
-
-    def __init__(self, inner):
-        self.inner = inner
-        self.asks = 0
-        self._answers: list[str] = []
-
-    def ask(self, images, prompt):
-        answer = self.inner.ask(images, prompt)
-        self.asks += 1
-        self._answers.append(answer)
-        return answer
-
-    def take(self) -> list[str]:
-        out, self._answers = self._answers, []
-        return out
-
-    def close(self):
-        self.inner.close()
-
-
-class ModelDownloadFailed(Exception):
-    """Detector / tracker / VLM weights could not be downloaded (network); user text set by the worker."""
+# Injection points for tests (the real ones need the GPU and the sidecar).
+vision_factory = None  # (profile) -> object with load / masks / ask / close like VisionClient
+embed_fn = None  # same signature as embed.train_embedding
+visible_fn = None  # same signature as cluster.visible_gaussians
+instance_mask_render = None  # passed to cluster.render_instance_masks(render=...)
 
 
 def _device() -> str:
-    try:
-        import torch
-
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    except ImportError:  # pragma: no cover
-        return "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def _tracker(device: str, profile: Profile):
-    if tracker_factory is not None:
-        return tracker_factory(device, profile)
-    from recon3d.objects.track import Tracker
-
-    return Tracker(device, profile.objects_detector, profile.objects_sam)
-
-
-def _vlm(device: str, profile: Profile):
-    if vlm_factory is not None:
-        return vlm_factory(device, profile)
-    from recon3d.objects.vlm import QwenVlm
-
-    return QwenVlm(profile.objects_vlm, device, four_bit=profile.objects_vlm_4bit)
-
-
-def _render_depths(*args, **kwargs):
-    fn = render_depths_fn
-    if fn is None:
-        from recon3d.objects.render_depth import render_depths as fn
-    return fn(*args, **kwargs)
-
-
-def _free_gb(device: str) -> float:
-    if device != "cuda":
-        return 0.0
-    try:
-        import torch
-
-        free, _ = torch.cuda.mem_get_info()
-        return free / 2**30
-    except Exception:  # pragma: no cover
-        return 0.0
-
-
-def _crop(img: Image.Image, box, pad: float = CROP_PAD) -> Image.Image:
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    x0, y0 = max(0, x0 - pad * w), max(0, y0 - pad * h)
-    x1, y1 = min(img.width, x1 + pad * w), min(img.height, y1 + pad * h)
-    if x1 - x0 < 2 or y1 - y0 < 2:
-        return img.copy()
-    return img.crop((int(x0), int(y0), int(x1), int(y1)))
-
-
-def _crops(seg: Segment, frames, root: Path) -> list[Image.Image]:
-    out = []
-    for fi, box in seg.best_views[:5]:
-        img = Image.open(root / frames[fi].image).convert("RGB")
-        out.append(_crop(img, box))
-    return out
+def _vision(profile: Profile):
+    if vision_factory is not None:
+        return vision_factory(profile)
+    return VisionClient()
 
 
 def _wall_bbox(wall: Wall, pad: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
@@ -135,151 +62,122 @@ def _wall_bbox(wall: Wall, pad: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
     return corners.min(axis=0) - pad, corners.max(axis=0) + pad
 
 
-def _verify_level(level, segs, supports, room, vlm, frames, root, rng, used, log) -> list[Verified]:
-    """Confirms the segments of one level (largest first). Structure level = door / window only."""
-    out: list[Verified] = []
-    for i, seg in enumerate(segs):
-        if i in used:
-            continue
-        support = supports[i]
-        if level == "structure":
-            # Spec §4.1: a door / window candidate is confirmed as such or dropped, never relabelled.
-            top = max(seg.votes, key=seg.votes.get) if seg.votes else None
-            if top not in ("door", "window"):
-                continue
-            used.add(i)
-            support = wall_support(seg, room) or support  # a window sill over a desk is still "in the wall"
-            options = [e for e in candidate_entries(seg, support, level) if door_window_ok(seg, e, room)]
-            if not options:
-                log(f"objects: verify structure seg{i} voted {top} but fails the door/window geometry -> dropped")
-                continue
-        else:
-            options = candidate_entries(seg, support, level)
-            if not options:
-                continue
-        entry = confirm(seg, support, options, _crops(seg, frames, root), vlm, rng)
-        answers = vlm.take() if hasattr(vlm, "take") else []
-        if entry is None:
-            l_, w_, h_ = seg.size_lwh
-            log(
-                f"objects: verify {level} seg{i} ({l_:.2f}x{w_:.2f}x{h_:.2f} m, {support}, {len(seg.frames)} frames, "
-                f"options {[e.zh for e in options]}) -> rejected, answers {answers}"
-            )
-            continue
-        log(f"objects: verify {level} seg{i} -> {entry.zh} ({support}, {len(seg.frames)} frames)")
-        out.append(Verified(seg, entry, support, confidence_of(seg, entry)))
-        used.add(i)
-    return out
-
-
 def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int:
-    """Builds the v2 object table for a finished job; returns the number of objects (structure included)."""
+    """Builds the v3 object table for a finished job; returns the number of records (structure included)."""
     from recon3d.capture.format import load_capture
-    from recon3d.objects.detect import DownloadError
+    from recon3d.recon.export_splat import load_ply, splat_order
 
     job_dir = Path(job_dir)
     workdir = job_dir / "capture"
     out_dir = job_dir / "objects"
     device = _device()
-    tracker = vlm = None
+    client = None
     t_start = time.monotonic()
-    log = lambda text: _log(job_dir, text)  # noqa: E731
+    log = lambda text: _log(job_dir, "objects: " + text)  # noqa: E731
     try:
         # --- inputs ---
         on_progress(0.0, STAGE_STRUCTURE)
         cap = load_capture(job_dir / "capture.zip", workdir)
         frames = cap.frames
         n = len(frames)
-        W, H = cap.manifest.image_width, cap.manifest.image_height
         poses_path = job_dir / "poses_cv.npy"
         if poses_path.is_file():
             c2w = np.asarray(np.load(poses_path), dtype=np.float64)[:n]
         else:
             c2w = np.stack([gl_to_cv_c2w(f.pose) for f in frames])
         Ks = np.array([[[f.fx, 0, f.cx], [0, f.fy, f.cy], [0, 0, 1]] for f in frames], dtype=np.float64)
-        h, w = round(H * DEPTH_SCALE), round(W * DEPTH_SCALE)
-        Ks_small = Ks.copy()
-        Ks_small[:, 0, :] *= w / W
-        Ks_small[:, 1, :] *= h / H
+        splats = load_ply(job_dir / "scene.ply", device)
+        means = splats.means.detach().cpu().numpy().astype(np.float64)
+        opac = torch.sigmoid(splats.opacities.detach()).cpu().numpy().reshape(-1)
 
-        # --- structure (0 -> 0.15): depth of every frame, then planes ---
+        # --- structure (0 -> 0.10) ---
         t0 = time.monotonic()
-        depths: list[np.ndarray] = []
-        for i, d in enumerate(_render_depths(job_dir / "scene.ply", c2w, Ks, W, H, device=device, scale=DEPTH_SCALE)):
-            depths.append(np.asarray(d, dtype=np.float16))
-            on_progress(0.12 * (i + 1) / n, STAGE_STRUCTURE)
-        cloud = depth_point_cloud(depths, Ks_small, c2w)
-        room = fit_room(cloud, c2w[:, :3, 3])
-        on_progress(0.15, STAGE_STRUCTURE)
-        log(
-            f"objects: structure {len(cloud)} points, floor={room.floor_y}, ceiling={room.ceiling_y}, "
-            f"{len(room.walls)} walls, {time.monotonic() - t0:.1f}s"
+        pts = gaussian_points(means, opac)
+        room = fit_room(pts, c2w[:, :3, 3])
+        on_progress(0.10, STAGE_STRUCTURE)
+        log(f"structure {len(pts)} points, floor={room.floor_y}, ceiling={room.ceiling_y}, {len(room.walls)} walls, {time.monotonic() - t0:.1f}s")
+
+        # --- SAM 3 masks on keyframes (0.10 -> 0.40) ---
+        t0 = time.monotonic()
+        on_progress(0.10, STAGE_MASKS)
+        kf_idx = select_keyframes(n, profile.objects_keyframes)
+        kf_frames = [cap.root / frames[i].image for i in kf_idx]
+        viewmats = torch.linalg.inv(torch.from_numpy(c2w[kf_idx]).float()).to(device)
+        Ks_t = torch.from_numpy(Ks[kf_idx]).float().to(device)
+        client = _vision(profile)
+        free_gb = client.load(Path(profile.objects_sam3_checkpoint), profile.objects_vlm, profile.objects_vlm_4bit)
+        log(f"vision sidecar up ({free_gb:.1f} GB free after loading SAM 3 + {profile.objects_vlm})")
+        keyframes: list[KeyframeMasks] = run_masks(
+            client, kf_frames, workdir, vocab.concepts(),
+            on_progress=lambda p: on_progress(0.10 + 0.30 * p, STAGE_MASKS),
         )
+        n_masks = sum(len(k.infos) for k in keyframes)
+        log(f"masks: {len(keyframes)} keyframes, {n_masks} masks, {time.monotonic() - t0:.1f}s")
 
-        # --- tracking (0.15 -> 0.55) ---
+        # --- instance embedding (0.40 -> 0.70) ---
         t0 = time.monotonic()
-        on_progress(0.15, STAGE_TRACK)
-        try:
-            tracker = _tracker(device, profile)
-            paths = [cap.root / f.image for f in frames]
-            tracks = tracker.run(paths, (h, w), on_frame=lambda fi: on_progress(0.15 + 0.4 * (fi + 1) / n, STAGE_TRACK))
-        except DownloadError as e:
-            raise ModelDownloadFailed(str(e)) from e
-        resident = profile.name != "laptop" and _free_gb(device) >= profile.objects_resident_min_free_gb
-        if not resident:
-            tracker.close()
-            tracker = None
-        segs_raw = [s for t in tracks if (s := track_to_segment(t, depths, Ks_small, c2w, h, w)) is not None]
-        segs = sorted(merge_segments(segs_raw), key=lambda s: -s.volume())
-        log(
-            f"objects: track {n} frames -> {len(tracks)} tracks, {len(segs_raw)} segments, {len(segs)} after merge, "
-            f"{time.monotonic() - t0:.1f}s"
+        on_progress(0.40, STAGE_EMBED)
+        train = embed_fn or embed_mod.train_embedding
+        feat = train(
+            splats, keyframes, viewmats, Ks_t, steps=profile.objects_embed_steps, device=device,
+            on_progress=lambda p: on_progress(0.40 + 0.30 * p, STAGE_EMBED),
         )
+        feat_np = feat.detach().cpu().numpy()
+        peak = torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0.0
+        log(f"embed: {profile.objects_embed_steps} steps, peak {peak:.2f} GB, {time.monotonic() - t0:.1f}s")
 
-        # --- verification (0.55 -> 0.9) ---
+        # --- clustering (0.70 -> 0.90) ---
         t0 = time.monotonic()
-        on_progress(0.55, STAGE_VERIFY)
-        supports = {i: support_of(seg, room, segs[:i]) for i, seg in enumerate(segs)}
-        rng = random.Random(0)
-        used: set[int] = set()
-        if len(segs) > MAX_VERIFY_SEGMENTS:
-            # keep the longest-tracked segments; the rest never reach the VLM
-            order = sorted(range(len(segs)), key=lambda i: -len(segs[i].frames))
-            used.update(order[MAX_VERIFY_SEGMENTS:])
-            log(f"objects: verify budget {MAX_VERIFY_SEGMENTS} of {len(segs)} segments, {len(segs) - MAX_VERIFY_SEGMENTS} skipped")
-        try:
-            vlm = _RecordingVlm(_vlm(device, profile))
-        except DownloadError as e:
-            raise ModelDownloadFailed(str(e)) from e
-        verified: list[Verified] = []
-        for li, level in enumerate(("structure", "furniture", "item")):
-            try:
-                verified += _verify_level(level, segs, supports, room, vlm, frames, cap.root, rng, used, log)
-            except DownloadError as e:
-                raise ModelDownloadFailed(str(e)) from e
-            on_progress(0.55 + 0.3 * (li + 1) / 3, STAGE_VERIFY)
-        before = len(verified)
-        verified = harmony_filter(verified, room)
-        asks = vlm.asks
-        vlm.close()
-        vlm = None
-        if tracker is not None:
-            tracker.close()
-            tracker = None
-        counts = {lv: sum(v.entry.level == lv for v in verified) for lv in ("structure", "furniture", "item")}
-        log(
-            f"objects: verify {len(segs)} segments -> {before} confirmed, {len(verified)} after harmony {counts}, "
-            f"{asks} asks, {time.monotonic() - t0:.1f}s"
-        )
+        on_progress(0.70, STAGE_CLUSTER)
+        visible = visible_fn or cluster_mod.visible_gaussians
+        vis_cache: dict[int, np.ndarray] = {}
 
-        # --- assignment (0.9 -> 0.97) ---
+        def visible_in(i: int) -> np.ndarray:
+            if i not in vis_cache:
+                lh, lw = keyframes[i].labels.shape
+                K_small = embed_mod.scaled_K(Ks_t[i : i + 1], lw / keyframes[i].size[1], lh / keyframes[i].size[0])
+                vis_cache[i] = visible(splats, viewmats[i : i + 1], K_small, lw, lh)
+            return vis_cache[i]
+
+        hits = cluster_mod.mask_hits(means, keyframes, viewmats, Ks_t, visible_in)
+        cand = cluster_mod.candidate_mask(opac, hits)
+        on_progress(0.78, STAGE_CLUSTER)
+        labels = cluster_mod.cluster_embeddings(feat_np, cand, min_cluster_size=CLUSTER_MIN_SIZE)
+        n_raw = int(labels.max())
+        labels = cluster_mod.split_disconnected(means, labels, min_part=CLUSTER_MIN_SIZE)
+        instances = cluster_mod.instances_from_labels(means, labels)
+        on_progress(0.84, STAGE_CLUSTER)
+        cluster_mod.render_instance_masks(splats, instances, keyframes, viewmats, Ks_t, render=instance_mask_render)
+        on_progress(0.90, STAGE_CLUSTER)
+        log(f"cluster: {int(cand.sum())} candidates of {len(means)}, {n_raw} clusters, {len(instances)} after split, {time.monotonic() - t0:.1f}s")
+        if os.environ.get(DUMP_ENV) == "1":
+            np.save(job_dir / "feat.npy", feat_np)
+            np.save(job_dir / "clusters.npy", labels)
+
+        # --- labels (0.90 -> 0.97) ---
         t0 = time.monotonic()
-        on_progress(0.9, STAGE_ASSIGN)
-        positions = read_splat_positions(job_dir / "scene.splat")
-        # object ids 1..N in verified order (structure openings, furniture, items)
-        ids = assign_mod.assign_by_voxels(positions, [v.seg for v in verified])
-        openings = [(i + 1, v.seg) for i, v in enumerate(verified) if v.entry.en in ("door", "window")]
-        ids, structure_ids = assign_mod.assign_structure(positions, room, ids, first_id=len(verified) + 1, openings=openings)
+        on_progress(0.90, STAGE_LABEL)
+        ask_img = workdir / "ask.jpg"
+
+        def ask(img: Image.Image, prompt: str) -> str:
+            img.save(ask_img, quality=90)
+            return client.ask(ask_img, prompt)
+
+        kept, asks = label_mod.label_instances(instances, keyframes, room, means, kf_frames, viewmats, ask, log_fn=log)
+        client.close()
+        client = None
+        kept.sort(key=lambda lb: (LEVEL_ORDER[lb.entry.level], -label_mod.volume(lb.inst)))
+        counts = {lv: sum(lb.entry.level == lv for lb in kept) for lv in LEVEL_ORDER}
+        log(f"label: {len(instances)} instances -> {len(kept)} kept {counts}, {asks} asks, {time.monotonic() - t0:.1f}s")
+        on_progress(0.97, STAGE_LABEL)
+
+        # --- assignment and table (0.97 -> 1.0) ---
+        t0 = time.monotonic()
+        ids = np.zeros(len(means), dtype=np.uint16)
+        for k, lb in enumerate(kept, start=1):
+            ids[lb.inst.gaussian_idx] = k
+        openings = [(k, lb.inst) for k, lb in enumerate(kept, start=1) if lb.entry.en in ("door", "window")]
+        ids, structure_ids = assign_mod.assign_structure(means, room, ids, first_id=len(kept) + 1, openings=openings)
         structure_kinds: list[tuple[str, Wall | None]] = []
         if room.floor_y is not None:
             structure_kinds.append(("floor", None))
@@ -288,9 +186,8 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         structure_kinds += [("wall", wl) for wl in room.walls]
         assert len(structure_kinds) == len(structure_ids)
 
-        # drop anything that owns no Gaussian (cannot be highlighted), renumber 1..M
-        counts_g = np.bincount(ids, minlength=len(verified) + len(structure_ids) + 1)
-        keep_obj = [i for i in range(len(verified)) if counts_g[i + 1] > 0]
+        counts_g = np.bincount(ids, minlength=len(kept) + len(structure_ids) + 1)
+        keep_obj = [i for i in range(len(kept)) if counts_g[i + 1] > 0]
         keep_struct = [k for k, sid in enumerate(structure_ids) if counts_g[sid] > 0]
         remap = np.zeros(len(counts_g), dtype=np.uint16)
         new_id = 1
@@ -303,40 +200,37 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             remap[structure_ids[k]] = new_id
             new_id += 1
         ids = remap[ids]
-        dropped = (len(verified) - len(keep_obj)) + (len(structure_ids) - len(keep_struct))
-        log(
-            f"objects: assign {len(positions)} gaussians, {int((ids > 0).sum())} assigned, {dropped} without gaussians dropped, "
-            f"{time.monotonic() - t0:.1f}s"
-        )
+        cid_to_new = {kept[i].inst.cid: obj_new[i] for i in keep_obj}
 
-        # --- records, thumbnails, relations, table (0.97 -> 1.0) ---
-        t0 = time.monotonic()
         if out_dir.exists():
             shutil.rmtree(out_dir)
         (out_dir / "thumbs").mkdir(parents=True)
-        verified_index = {id(v.seg): i for i, v in enumerate(verified)}  # segment -> position in verified
         records: list[ObjectRecord] = []
         for i in keep_obj:
-            v = verified[i]
+            lb = kept[i]
             oid = obj_new[i]
-            support = v.support
-            if support.startswith("on:"):  # on:<index into segs> -> on:<final object id>, or none if that object was dropped
-                vi = verified_index.get(id(segs[int(support.split(":")[1])]))
-                support = f"on:{obj_new[vi]}" if vi is not None and vi in obj_new else "none"
-            fi, box = v.seg.best_views[0]
-            img = Image.open(cap.root / frames[fi].image).convert("RGB")
-            crop_thumbnail(img, box).save(out_dir / "thumbs" / f"{oid}.jpg", quality=85)
-            lo, hi = v.seg.bbox_min, v.seg.bbox_max
+            support = lb.support
+            if support.startswith("on:"):
+                support = f"on:{cid_to_new[int(support[3:])]}" if int(support[3:]) in cid_to_new else "none"
+            views = label_mod.best_views(lb.inst, viewmats, n=1)
+            box = label_mod.mask_box_full(lb.inst, keyframes, views[0]) if views else None
+            if box is not None:
+                with Image.open(kf_frames[views[0]]) as img:
+                    crop_thumbnail(img.convert("RGB"), box).save(out_dir / "thumbs" / f"{oid}.jpg", quality=85)
+            else:
+                Image.new("RGB", (256, 144), "white").save(out_dir / "thumbs" / f"{oid}.jpg", quality=85)
+            lo, hi = lb.inst.bbox_min, lb.inst.bbox_max
             records.append(
                 ObjectRecord(
-                    id=oid, label=v.entry.en, label_zh=v.entry.zh, score=float(v.confidence), views=len(v.seg.frames),
+                    id=oid, label=lb.entry.en, label_zh=lb.entry.zh, score=float(lb.confidence), views=int(lb.vote.views),
                     center=tuple(float(x) for x in (lo + hi) / 2), bbox_min=tuple(float(x) for x in lo),
-                    bbox_max=tuple(float(x) for x in hi), gaussian_count=int((ids == oid).sum()), level=v.entry.level,
-                    size=tuple(float(x) for x in v.seg.size_lwh), support=support, confidence=float(v.confidence),
+                    bbox_max=tuple(float(x) for x in hi), gaussian_count=int((ids == oid).sum()), level=lb.entry.level,
+                    size=tuple(float(x) for x in lb.inst.size_lwh), support=support, confidence=float(lb.confidence),
                 )
             )
-        first_img = Image.open(cap.root / frames[0].image).convert("RGB")
-        xz = cloud[:, [0, 2]] if len(cloud) else np.zeros((1, 2))
+        with Image.open(kf_frames[0]) as first_img:
+            first_img = first_img.convert("RGB")
+        xz = pts[:, [0, 2]] if len(pts) else np.zeros((1, 2))
         for k in keep_struct:
             kind, wall = structure_kinds[k]
             oid = int(remap[structure_ids[k]])
@@ -349,7 +243,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             crop_thumbnail(first_img, (0, 0, first_img.width, first_img.height)).save(out_dir / "thumbs" / f"{oid}.jpg", quality=85)
             records.append(
                 ObjectRecord(
-                    id=oid, label=kind, label_zh=STRUCTURE_ZH[kind], score=1.0, views=n,
+                    id=oid, label=kind, label_zh=STRUCTURE_ZH[kind], score=1.0, views=len(keyframes),
                     center=tuple(float(x) for x in (lo + hi) / 2), bbox_min=tuple(float(x) for x in lo),
                     bbox_max=tuple(float(x) for x in hi), gaussian_count=int((ids == oid).sum()), level="structure",
                     size=(float(hi[0] - lo[0]), float(hi[2] - lo[2]), float(hi[1] - lo[1])), support="none", confidence=1.0,
@@ -358,18 +252,22 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         records.sort(key=lambda r: r.id)
         home_look = c2w[0][:3, 2] if len(c2w) else None  # OpenCV +Z = view direction
         relations = compute_relations([r for r in records if r.level != "structure"], home_look)
-        write_objects(out_dir, job_dir.name, n, ids, records, relations, structure=room.to_json())
+        # objects.bin follows scene.splat, which is a sorted subset of scene.ply
+        ids_splat = ids[splat_order(splats)]
+        write_objects(out_dir, job_dir.name, len(keyframes), ids_splat, records, relations, structure=room.to_json())
+        dropped = (len(kept) - len(keep_obj)) + (len(structure_ids) - len(keep_struct))
         log(
-            f"objects: table {len(records)} records ({len(keep_obj)} objects + {len(keep_struct)} structure), "
-            f"thumbs+relations {time.monotonic() - t0:.1f}s; total {time.monotonic() - t_start:.1f}s"
+            f"table {len(records)} records ({len(keep_obj)} objects + {len(keep_struct)} structure), {dropped} without gaussians dropped, "
+            f"{int((ids > 0).sum())}/{len(ids)} gaussians assigned, {time.monotonic() - t0:.1f}s; total {time.monotonic() - t_start:.1f}s"
         )
         on_progress(1.0, None)
         return len(records)
     finally:
-        for m in (tracker, vlm):
-            if m is not None:
-                try:
-                    m.close()
-                except Exception:  # pragma: no cover
-                    traceback.print_exc()
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # pragma: no cover
+                traceback.print_exc()
         shutil.rmtree(workdir, ignore_errors=True)
+        if device == "cuda":
+            torch.cuda.empty_cache()

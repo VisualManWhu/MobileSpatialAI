@@ -141,23 +141,3 @@ def candidates(size_lwh: tuple[float, float, float], support: str, level: Level,
         for e in by_level(level)
         if e.h_min - t <= h <= e.h_max + t and e.l_min - t <= longest <= e.l_max + t and (kind == "none" or kind in e.supports)
     ]
-
-
-def prompt_batches(max_per_batch: int = 20) -> list[str]:
-    """Grounding DINO text prompts: "cup. bottle. ... ." in batches (its token budget is small)."""
-    names = [e.en for e in VOCAB]
-    return [". ".join(names[i : i + max_per_batch]) + "." for i in range(0, len(names), max_per_batch)]
-
-
-def label_of(phrase: str) -> str | None:
-    """Vocab entry for a detector phrase such as "remote control phone": the longest entry that
-    appears as whole words in the phrase; None when nothing matches ("trash" is not "trash can")."""
-    words = phrase.lower().split()
-    best: str | None = None
-    for e in VOCAB:
-        parts = e.en.split()
-        n = len(parts)
-        if any(words[i : i + n] == parts for i in range(len(words) - n + 1)):
-            if best is None or len(e.en) > len(best):
-                best = e.en
-    return best

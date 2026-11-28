@@ -47,19 +47,6 @@ def test_every_entry_has_sane_ranges():
         assert e.supports <= {"floor", "wall", "ceiling", "on"}, e.en
 
 
-def test_prompt_batches_cover_vocab_in_groups_of_20():
-    batches = vocab.prompt_batches()
-    n = len(vocab.VOCAB)
-    assert len(batches) == -(-n // 20) and all(b.endswith(".") for b in batches)
-    assert sum(b.count(". ") + 1 for b in batches) == n
-
-
-def test_label_of_maps_detector_phrases_back_to_vocab():
-    assert vocab.label_of("remote control phone") == "remote control"
-    assert vocab.label_of("trash") is None and vocab.label_of("trash can") == "trash can"
-    assert vocab.label_of("cup") == "cup"
-
-
 def test_ids_roundtrip_little_endian_uint16():
     ids = np.array([0, 1, 65535, 7], dtype=np.uint16)
     data = table.encode_ids(ids)

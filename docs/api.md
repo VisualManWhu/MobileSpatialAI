@@ -55,8 +55,8 @@ multipart 表单，字段 `capture` 为拍摄包 zip（见 capture-format.md）�
   位姿优化失败时自动按快速模式重建，完成后 `message` 为 `完成（高精位姿失败，已按快速模式重建）`，原因在服务端 `log.txt`。
 - `mode`: `fast` | `precise`（老任务的 status.json 没有该字段时按 `fast`）。
 - `objects`: 物体识别（第二期）状态块，`GET /jobs` 的每行里也有。`state`: `none`（没跑过）| `queued` | `running` | `done` | `failed`；
-  `progress` 0..1（检测 0→0.6，合并 →0.75，归属 →0.95，截图 →1.0）；`message` 运行中为 `识别物体 (检测)` / `(合并)` / `(归属)` / `(截图)`，
-  失败时为原因（`显存不足，请降低分辨率或改用服务器`、`模型下载失败，请检查网络`、`识别失败，请重试；…`）；`count` 完成后的物体数。
+  `progress` 0..1（结构 0→0.10，分割 →0.40，嵌入 →0.70，归类 →0.90，确认 →1.0）；`message` 运行中为 `识别物体 (结构)` / `(分割)` / `(嵌入)` / `(归类)` / `(确认)`，
+  失败时为原因（`显存不足，请降低分辨率或改用服务器`、`模型下载失败，请检查网络`、`SAM 3 权重不存在，请把 sam3.pt 放到服务器的 checkpoints/sam3/ 下`、`识别失败，请重试；…`）；`count` 完成后的物体数。
   服务重启时 `queued` / `running` 的识别回到 `queued` 自动续跑；任务本身的 `state` 不受识别影响。
 
 任务不存在：`404`，`{"detail":"任务不存在"}`。
@@ -88,7 +88,7 @@ multipart 表单，字段 `capture` 为拍摄包 zip（见 capture-format.md）�
 
 - `objects.json`：
   ```json
-  {"version": 2, "job_id": "…", "frames_used": 1123, "gaussians": 983112,
+  {"version": 3, "job_id": "…", "frames_used": 200, "gaussians": 983112,
    "objects": [{"id": 1, "label": "chair", "label_zh": "椅子", "score": 0.64, "views": 17,
                 "center": [x, y, z], "bbox": {"min": [x, y, z], "max": [x, y, z]},
                 "gaussian_count": 23410, "thumb": "thumbs/1.jpg",
@@ -98,9 +98,10 @@ multipart 表单，字段 `capture` 为拍摄包 zip（见 capture-format.md）�
                  "walls": [{"id": 1, "normal": [nx, 0, nz], "d": 2.0, "u": [ux, 0, uz], "extent": [u0, u1, y0, y1]}]}}
   ```
   `id` 从 1 起连续；坐标为场景世界系（与 `scene.splat` 一致，+Y 向上）；`rel` ∈ `on` / `in` / `next_to` / `left_of` / `right_of`。
-  v2 新增：`level` ∈ `structure`（地面、天花板、墙面、门、窗）/ `furniture` / `item`；`size` 为重力对齐的长、宽、高（米）；
-  `support` ∈ `floor` / `ceiling` / `on:<id>` / `wall:<id>` / `none`；`confidence` 0–1（提议器与最终标签一致的帧占比）；
-  `views` 为该物体被跟踪到的帧数。`structure` 为房间结构：墙的平面方程 `normal · p + d = 0`（法向朝室内），
+  v2 起有：`level` ∈ `structure`（地面、天花板、墙面、门、窗）/ `furniture` / `item`；`size` 为重力对齐的长、宽、高（米）；
+  `support` ∈ `floor` / `ceiling` / `on:<id>` / `wall:<id>` / `none`；`confidence` 0–1（v3：最终标签在 SAM 3 概念投票里的得分占比）；
+  `views` 为该物体与 SAM 3 掩码匹配上的关键帧数；`frames_used` 为参与的关键帧数（v3 固定抽样，server 档 200）。v3 的字段与 v2 相同，
+  物体 id 来自高斯上的 3D 实例聚类，高亮区域就是该实例的全部高斯（`docs/superpowers/specs/2026-11-28-recon3d-objects-v3-design.md`）。`structure` 为房间结构：墙的平面方程 `normal · p + d = 0`（法向朝室内），
   `u` 为墙面内的水平轴，`extent` 为 `[u_min, u_max, y_min, y_max]`。版本 1 的表（无这些字段）手机端仍可打开。
 - `objects.bin`：`gaussians` 个 little-endian `uint16`，第 i 个是 `scene.splat` 第 i 个高斯所属物体 `id`，0 = 无。
 - `thumbs/{id}.jpg`：代表截图（长边 256）。

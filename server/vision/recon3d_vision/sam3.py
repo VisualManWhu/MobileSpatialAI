@@ -92,7 +92,8 @@ class Sam3Runner:
         img = Image.open(image).convert("RGB")
         w, h = img.size
         dets: list[tuple[str, float, np.ndarray, np.ndarray]] = []
-        with torch.inference_mode():
+        # the sam3 package runs its ViT in bfloat16 (its notebooks wrap inference in autocast)
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.device == "cuda"):
             state = self.processor.set_image(img)
             for concept in concepts:
                 res = self.processor.set_text_prompt(state=state, prompt=concept)
@@ -104,6 +105,7 @@ class Sam3Runner:
                 for s, m, b in zip(scores, masks, boxes):
                     if s < threshold:
                         continue
+                    b = np.array([min(max(b[0], 0.0), w), min(max(b[1], 0.0), h), min(max(b[2], 0.0), w), min(max(b[3], 0.0), h)])
                     if m.shape != (h, w):
                         m = np.array(Image.fromarray(m.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127
                     dets.append((concept, float(s), m, b))

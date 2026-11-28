@@ -19,6 +19,7 @@ ObjectsPipeline = Callable[[Path, OnProgress], int]
 
 OOM_MESSAGE = "显存不足，请降低分辨率或改用服务器"
 GPU_FAULT_MESSAGE = "服务端 GPU 出错，已自动重启，请点重试"
+SAM3_CHECKPOINT_MESSAGE = "SAM 3 权重不存在，请把 sam3.pt 放到服务器的 checkpoints/sam3/ 下"
 COLLAPSE_FAST_MESSAGE = "快速模式重建失败：手机位姿精度不足，请改用高精模式"
 COLLAPSE_PRECISE_MESSAGE = "重建失败：位姿精度不足，请放慢移动、多角度环绕后重新拍摄"
 # Exit code the worker uses to kill the whole server after a sticky CUDA fault; the
@@ -64,8 +65,13 @@ def objects_failure_message(e: BaseException, job_id: str) -> str:
         return OOM_MESSAGE
     if is_cuda_fault(e):
         return GPU_FAULT_MESSAGE
-    if type(e).__name__ == "ModelDownloadFailed":
+    kind = getattr(e, "kind", None) if type(e).__name__ == "VisionError" else None  # objects.vision_client
+    if kind == "oom":
+        return OOM_MESSAGE
+    if kind == "download" or type(e).__name__ == "ModelDownloadFailed":
         return MODEL_DOWNLOAD_MESSAGE
+    if kind == "checkpoint":
+        return SAM3_CHECKPOINT_MESSAGE
     return f"识别失败，请重试；如仍失败，把服务端 data/jobs/{job_id}/log.txt 发给开发者"
 
 

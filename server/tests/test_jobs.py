@@ -642,12 +642,12 @@ def test_worker_runs_objects_work_and_records_result(store, tmp_path):
 
 
 def test_worker_objects_failure_messages(store, tmp_path):
-    from recon3d.objects.pipeline import ModelDownloadFailed
+    from recon3d.objects.vision_client import VisionError
 
     job_id = _done_job(store, tmp_path)
 
     def boom(job_dir, on_progress):
-        raise ModelDownloadFailed("hf down")
+        raise VisionError("download", "LocalEntryNotFoundError: hf down")
 
     w = Worker(store, lambda d, m, p: None, objects_pipeline=boom)
     w.start()

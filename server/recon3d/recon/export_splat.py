@@ -17,20 +17,24 @@ def _np(t: torch.Tensor) -> np.ndarray:
     return t.detach().cpu().float().numpy()
 
 
+def splat_order(splats: Splats, min_opacity: float = 0.005) -> np.ndarray:
+    """Indices (into the Splats / .ply order) of the Gaussians the .splat holds, in .splat order:
+    opacity >= min_opacity, most important (volume x alpha) first. objects.bin follows this order."""
+    scales = _np(splats.scales)
+    alpha = 1.0 / (1.0 + np.exp(-_np(splats.opacities).reshape(-1).astype(np.float64)))
+    keep = np.nonzero(alpha >= min_opacity)[0]
+    importance = np.exp(scales[keep].astype(np.float64).sum(axis=1)) * alpha[keep]
+    return keep[np.argsort(-importance, kind="stable")]
+
+
 def export_splat(splats: Splats, path: Path, min_opacity: float = 0.005) -> int:
     """Write 32-byte-per-Gaussian .splat; returns the number of Gaussians written."""
-    means = _np(splats.means)
-    scales = _np(splats.scales)
-    quats = _np(splats.quats)
-    alpha = 1.0 / (1.0 + np.exp(-_np(splats.opacities).reshape(-1).astype(np.float64)))
-    sh0 = _np(splats.sh0).reshape(-1, 3)
-
-    keep = alpha >= min_opacity
-    means, scales, quats, alpha, sh0 = (a[keep] for a in (means, scales, quats, alpha, sh0))
-
-    importance = np.exp(scales.astype(np.float64).sum(axis=1)) * alpha
-    order = np.argsort(-importance, kind="stable")
-    means, scales, quats, alpha, sh0 = (a[order] for a in (means, scales, quats, alpha, sh0))
+    order = splat_order(splats, min_opacity)
+    means = _np(splats.means)[order]
+    scales = _np(splats.scales)[order]
+    quats = _np(splats.quats)[order]
+    alpha = 1.0 / (1.0 + np.exp(-_np(splats.opacities).reshape(-1).astype(np.float64)))[order]
+    sh0 = _np(splats.sh0).reshape(-1, 3)[order]
 
     n = len(means)
     out = np.empty(n, dtype=SPLAT_DTYPE)

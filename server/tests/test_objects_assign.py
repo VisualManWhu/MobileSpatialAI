@@ -1,43 +1,17 @@
+from types import SimpleNamespace
+
 import numpy as np
 from PIL import Image
 
-from recon3d.objects.assign import assign_by_voxels, assign_structure
-from recon3d.objects.segments import VOXEL_M, Segment
+from recon3d.objects.assign import assign_structure
 from recon3d.objects.structure import Room, Wall
 from recon3d.objects.thumbs import crop_thumbnail
-
-
-def block(x0, y0, z0, n, frames=(0, 1, 2, 3, 4)):
-    g = np.stack(np.mgrid[0:n, 0:n, 0:n], -1).reshape(-1, 3) + np.array([x0, y0, z0])
-    lo = g.min(0) * VOXEL_M
-    hi = (g.max(0) + 1) * VOXEL_M
-    size = float(n * VOXEL_M)
-    return Segment([1], list(frames), g, lo, hi, (size, size, size), {}, [])
-
-
-def test_voxel_hits_assign_smallest_object_and_respect_the_one_voxel_halo():
-    big = block(0, 0, 0, 20)  # 0.4 m cube
-    small = block(5, 5, 5, 4)  # 8 cm cube inside it
-    positions = np.array(
-        [
-            [0.11, 0.11, 0.11],  # inside small -> small (id 2)
-            [0.35, 0.35, 0.35],  # inside big only -> big (id 1)
-            [0.41, 0.2, 0.2],  # 1 cm past big's face: within the one-voxel (2 cm) halo -> big
-            [0.47, 0.2, 0.2],  # 7 cm past: nothing
-            [5.0, 5.0, 5.0],  # far away: nothing
-        ]
-    )
-    ids = assign_by_voxels(positions, [big, small])
-    assert ids.dtype == np.uint16
-    assert ids.tolist() == [2, 1, 1, 0, 0]
 
 
 def test_structure_assignment_fills_only_unassigned_gaussians_in_order():
     wall = Wall(1, np.array([1.0, 0.0, 0.0]), 2.0, np.array([0.0, 0.0, 1.0]), (-2.0, 2.0, 0.0, 2.6))  # x = -2
     room = Room(0.0, 2.6, [wall])
-    door = block(-100, 0, 0, 5)  # a slab at x in [-2.0, -1.9], y 0..0.1, z 0..0.1 (stands in for a door's voxels)
-    door.bbox_min = np.array([-2.1, 0.0, -0.5])
-    door.bbox_max = np.array([-1.9, 2.0, 0.5])
+    door = SimpleNamespace(bbox_min=np.array([-2.1, 0.0, -0.5]), bbox_max=np.array([-1.9, 2.0, 0.5]))  # a door's box in the wall
     positions = np.array(
         [
             [0.0, 0.02, 0.0],  # on the floor

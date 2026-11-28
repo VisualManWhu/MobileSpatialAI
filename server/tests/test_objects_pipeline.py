@@ -1,8 +1,11 @@
-"""End-to-end pipeline v2 on a synthetic room: analytic depth of a box room with a chair-sized block
-and a phone-sized slab on top of it, a fake tracker (masks from the analytic id map), a fake VLM."""
+"""End-to-end pipeline v3 on a synthetic room: a box room with a chair-sized block, a phone-sized
+slab on it and a door-like slab flush with a wall. Fakes: a vision client whose masks come from the
+analytic object-id map, an embedding that is a one-hot of the true object, a visibility of "all",
+and an instance-mask renderer that projects the instance's Gaussians."""
 import json
 import shutil
 import zipfile
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -12,18 +15,22 @@ from PIL import Image
 import recon3d.objects.pipeline as op
 from recon3d.capture.poses import gl_to_cv_c2w
 from recon3d.config import PROFILES
+from recon3d.objects.masks import select_keyframes
 from recon3d.objects.pipeline import run_objects
-from recon3d.objects.segments import Track, pack_mask
+from recon3d.objects.vision_client import MaskInfo, VisionError
 from recon3d.recon.export_splat import export_ply, export_splat
 from recon3d.recon.trainer import Splats
 from tests.fixtures.make_capture import make_capture
 
 W, H, FX = 384, 216, 160.0
-N_FRAMES = 48  # each half of the chair track needs a few down-pitched frames to see its legs 3 times
+N_FRAMES = 48
 ROOM_LO, ROOM_HI = np.array([-2.0, 0.0, -2.5]), np.array([2.0, 2.6, 2.5])
 CHAIR_LO, CHAIR_HI = np.array([0.75, 0.0, -1.25]), np.array([1.25, 0.9, -0.75])
 PHONE_LO, PHONE_HI = np.array([0.9, 0.9, -1.05]), np.array([1.08, 0.92, -0.96])  # 18 x 9 x 2 cm on the chair
 TALL_LO, TALL_HI = np.array([-2.0, 0.0, 0.0]), np.array([-1.9, 2.0, 0.9])  # a door-like slab flush with the x = -2 wall
+OBJECTS = [(CHAIR_LO, CHAIR_HI), (PHONE_LO, PHONE_HI), (TALL_LO, TALL_HI)]
+N_ROOM, N_WALL, N_CHAIR, N_PHONE, N_TALL = 3000, 500, 400, 120, 300
+N_ALL = N_ROOM + 5 * N_WALL + N_CHAIR + N_PHONE + N_TALL
 
 
 def gl_pose(yaw_deg, pitch_deg, eye=(0.0, 1.4, 0.0)):
@@ -39,8 +46,6 @@ def gl_pose(yaw_deg, pitch_deg, eye=(0.0, 1.4, 0.0)):
     return m.T.ravel().tolist()  # column-major
 
 
-# Even frames look towards the chair corner (yaw 45), odd frames towards the x = -2 wall with the door (yaw -90);
-# pitch cycles level / down / up so floor and ceiling are both seen. Small yaw jitter so views differ.
 POSES = [gl_pose((45 if i % 2 == 0 else -90) + 6 * ((i // 2) % 5 - 2), (5, -25, 10)[i % 3]) for i in range(N_FRAMES)]
 
 
@@ -53,13 +58,13 @@ def _ray_box(eye, dirs, lo, hi):
     return tmin, tmax
 
 
-def render(c2w_cv, K, w, h, objects):
-    """Analytic depth (camera +Z) and object-id map: 0 = room shell, 1.. = objects in order."""
+def id_map(c2w_cv, K, w, h, objects=OBJECTS):
+    """Analytic object-id map: 0 = room shell, 1.. = objects in order."""
     vs, us = np.mgrid[0:h, 0:w]
     dirs_cam = np.stack([(us + 0.5 - K[0, 2]) / K[0, 0], (vs + 0.5 - K[1, 2]) / K[1, 1], np.ones_like(us, float)], -1)
     dirs = dirs_cam @ c2w_cv[:3, :3].T
     eye = c2w_cv[:3, 3]
-    _, t_exit = _ray_box(eye, dirs, ROOM_LO, ROOM_HI)  # camera is inside the room: hit = exit
+    _, t_exit = _ray_box(eye, dirs, ROOM_LO, ROOM_HI)
     t = t_exit.copy()
     ids = np.zeros((h, w), np.int32)
     for i, (lo, hi) in enumerate(objects, start=1):
@@ -67,105 +72,7 @@ def render(c2w_cv, K, w, h, objects):
         hit = (tmax >= tmin) & (tmin > 0) & (tmin < t)
         t[hit] = tmin[hit]
         ids[hit] = i
-    return (t * dirs_cam[..., 2]).astype(np.float32), ids
-
-
-class Scene:
-    def __init__(self, objects):
-        self.objects = objects
-
-    def depths(self, ply, c2w, Ks, width, height, device="cuda", scale=0.5):
-        h, w = round(height * scale), round(width * scale)
-        for c, K in zip(c2w, Ks):
-            Ks_small = K.copy()
-            Ks_small[0] *= w / width
-            Ks_small[1] *= h / height
-            yield render(c, Ks_small, w, h, self.objects)[0]
-
-    def ids(self, frame, c2w, Ks, width, height, scale=0.5):
-        h, w = round(height * scale), round(width * scale)
-        K = Ks[frame].copy()
-        K[0] *= w / width
-        K[1] *= h / height
-        return render(c2w[frame], K, w, h, self.objects)[1]
-
-
-class FakeTracker:
-    """Tracks straight from the analytic id map; `splits` maps object index -> list of frame ranges."""
-
-    def __init__(self, scene, c2w, Ks, splits, votes):
-        self.scene, self.c2w, self.Ks = scene, c2w, Ks
-        self.splits, self.votes = splits, votes
-        self.closed = False
-        self.frames_seen = 0
-
-    def run(self, image_paths, mask_hw, on_frame=None):
-        h, w = mask_hw
-        sx, sy = W / w, H / h
-        tracks = []
-        tid = 1
-        for oi, ranges in self.splits.items():
-            for rng in ranges:
-                t = Track(tid, [], [], [], dict(self.votes[oi]))
-                for fi in rng:
-                    m = self.scene.ids(fi, self.c2w, self.Ks, W, H) == oi + 1
-                    if m.sum() < 16:
-                        continue
-                    ys, xs = np.nonzero(m)
-                    t.frames.append(fi)
-                    t.masks.append(pack_mask(m))
-                    t.boxes.append((xs.min() * sx, ys.min() * sy, (xs.max() + 1) * sx, (ys.max() + 1) * sy))
-                if t.frames:
-                    tracks.append(t)
-                tid += 1
-        for fi in range(len(image_paths)):
-            self.frames_seen += 1
-            if on_frame:
-                on_frame(fi)
-        return tracks
-
-    def close(self):
-        self.closed = True
-
-
-class FakeVlm:
-    def __init__(self, answers):
-        self.answers = list(answers)
-        self.prompts = []
-        self.closed = False
-
-    def ask(self, images, prompt):
-        self.prompts.append(prompt)
-        return self.answers.pop(0) if self.answers else "不确定"
-
-    def close(self):
-        self.closed = True
-
-
-def _job(tmp_path):
-    job = tmp_path / "job"
-    job.mkdir()
-    shutil.copy(make_capture(tmp_path, n_frames=N_FRAMES, image_width=W, image_height=H, fx=FX, fy=FX, poses=POSES), job / "capture.zip")
-    # Gaussians: a grid filling the room shell neighbourhood, the chair and the phone
-    g = torch.Generator().manual_seed(0)
-    pts = [torch.rand(3000, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)]
-    pts[0][:, 1] = torch.where(torch.rand(3000, generator=g) < 0.5, torch.full((3000,), 0.01), pts[0][:, 1])  # half on the floor
-    pts.append(torch.rand(400, 3, generator=g) * torch.tensor(CHAIR_HI - CHAIR_LO) + torch.tensor(CHAIR_LO))
-    pts.append(torch.rand(60, 3, generator=g) * torch.tensor(PHONE_HI - PHONE_LO) + torch.tensor(PHONE_LO))
-    pts.append(torch.rand(300, 3, generator=g) * torch.tensor(TALL_HI - TALL_LO) + torch.tensor(TALL_LO))
-    means = torch.cat(pts).float()
-    n = len(means)
-    s = Splats(
-        means=means,
-        scales=torch.full((n, 3), float(np.log(0.05))),
-        quats=torch.tensor([[1.0, 0, 0, 0]] * n),
-        opacities=torch.full((n,), 3.0),
-        sh0=torch.zeros(n, 1, 3),
-        shN=torch.zeros(n, 0, 3),
-    )
-    export_splat(s, job / "scene.splat")
-    export_ply(s, job / "scene.ply")
-    return job
+    return ids
 
 
 def _geometry():
@@ -174,134 +81,234 @@ def _geometry():
     return c2w, Ks
 
 
-def _install(monkeypatch, scene, splits, votes, answers):
-    c2w, Ks = _geometry()
-    tracker = FakeTracker(scene, c2w, Ks, splits, votes)
-    vlm = FakeVlm(answers)
-    monkeypatch.setattr(op, "render_depths_fn", scene.depths, raising=False)
-    monkeypatch.setattr(op, "tracker_factory", lambda device, profile: tracker, raising=False)
-    monkeypatch.setattr(op, "vlm_factory", lambda device, profile: vlm, raising=False)
-    return tracker, vlm
+def _job(tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    shutil.copy(make_capture(tmp_path, n_frames=N_FRAMES, image_width=W, image_height=H, fx=FX, fy=FX, poses=POSES), job / "capture.zip")
+    g = torch.Generator().manual_seed(0)
+    pts = [torch.rand(N_ROOM, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)]
+    pts[0][:, 1] = torch.where(torch.rand(N_ROOM, generator=g) < 0.8, torch.full((N_ROOM,), 0.01), pts[0][:, 1])  # mostly on the floor, a fifth floating
+    for x0 in (ROOM_LO[0], ROOM_HI[0]):  # wall surfaces, so the structure layer finds four walls
+        w = torch.rand(N_WALL, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)
+        w[:, 0] = x0
+        pts.append(w)
+    for z0 in (ROOM_LO[2], ROOM_HI[2]):
+        w = torch.rand(N_WALL, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)
+        w[:, 2] = z0
+        pts.append(w)
+    ceil = torch.rand(N_WALL, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)
+    ceil[:, 1] = ROOM_HI[1]
+    pts.append(ceil)
+    for (lo, hi), n in zip(OBJECTS, (N_CHAIR, N_PHONE, N_TALL)):
+        pts.append(torch.rand(n, 3, generator=g) * torch.tensor(hi - lo) + torch.tensor(lo))
+    means = torch.cat(pts).float()
+    n = len(means)
+    s = Splats(
+        means=means, scales=torch.full((n, 3), float(np.log(0.05))), quats=torch.tensor([[1.0, 0, 0, 0]] * n),
+        opacities=torch.full((n,), 3.0), sh0=torch.zeros(n, 1, 3), shN=torch.zeros(n, 0, 3),
+    )
+    export_splat(s, job / "scene.splat")
+    export_ply(s, job / "scene.ply")
+    return job
+
+
+TRUE_OBJ = np.r_[np.zeros(N_ROOM + 5 * N_WALL, int), np.full(N_CHAIR, 1), np.full(N_PHONE, 2), np.full(N_TALL, 3)]
+
+
+class FakeVision:
+    """Masks from the analytic id map of the keyframe the image file stands for; canned VLM answers."""
+
+    def __init__(self, concepts_by_obj: dict[int, dict[str, float]], answers: list[str], keyframes: list[int], fail_load: VisionError | None = None):
+        self.concepts_by_obj = concepts_by_obj
+        self.answers = list(answers)
+        self.keyframes = keyframes
+        self.fail_load = fail_load
+        self.prompts: list[str] = []
+        self.loaded = None
+        self.closed = False
+        c2w, Ks = _geometry()
+        self.c2w, self.Ks = c2w, Ks
+
+    def load(self, ckpt, vlm, vlm_4bit):
+        if self.fail_load is not None:
+            raise self.fail_load
+        self.loaded = (Path(ckpt), vlm, vlm_4bit)
+        return 40.0
+
+    def masks(self, image: Path, concepts, threshold, out: Path):
+        k = int(Path(image).stem)
+        fi = self.keyframes[k]
+        with Image.open(image) as im:
+            w, h = im.size
+        lw, lh = w // 4, h // 4
+        K = self.Ks[fi].copy()
+        K[0] *= lw / W
+        K[1] *= lh / H
+        ids = id_map(self.c2w[fi], K, lw, lh)
+        labels = np.zeros((lh, lw), np.uint8)
+        infos = []
+        mid = 0
+        for oi, concept_scores in self.concepts_by_obj.items():
+            m = ids == oi
+            if m.sum() < 4:
+                continue
+            mid += 1
+            labels[m] = mid
+            ys, xs = np.nonzero(m)
+            infos.append({"id": mid, "concepts": concept_scores, "box": [xs.min() * 4.0, ys.min() * 4.0, (xs.max() + 1) * 4.0, (ys.max() + 1) * 4.0], "area": int(m.sum()) * 16})
+        np.savez(out, labels=labels, size=np.array([h, w]))
+        return [MaskInfo(id=i["id"], concepts=i["concepts"], box=tuple(i["box"]), area=i["area"]) for i in infos]
+
+    def ask(self, image: Path, prompt: str) -> str:
+        self.prompts.append(prompt)
+        return self.answers.pop(0) if self.answers else "不确定"
+
+    def close(self):
+        self.closed = True
+
+
+def fake_embed(splats, keyframes, viewmats, Ks, *, steps, device, on_progress=None, **_):
+    """One-hot of the true object (x3) plus noise; room Gaussians spread out so they never cluster."""
+    g = torch.Generator().manual_seed(1)
+    n = len(splats.means)
+    feat = torch.rand(n, 16, generator=g) * 6 - 3
+    for oi in (1, 2, 3):
+        sel = torch.from_numpy(TRUE_OBJ == oi)
+        base = torch.zeros(16)
+        base[oi] = 3.0
+        feat[sel] = base + 0.05 * torch.randn(int(sel.sum()), 16, generator=g)
+    if on_progress:
+        on_progress(1.0)
+    return feat.to(device)
+
+
+def fake_render(sub, viewmat, K, w, h):
+    """Alpha = 1 where an instance Gaussian centre projects (dilated by one cell)."""
+    vm = viewmat[0].cpu().numpy()
+    k = K[0].cpu().numpy()
+    cam = sub.means.cpu().numpy() @ vm[:3, :3].T + vm[:3, 3]
+    z = cam[:, 2]
+    ok = z > 0.05
+    u = (k[0, 0] * cam[ok, 0] / z[ok] + k[0, 2]).astype(int)
+    v = (k[1, 1] * cam[ok, 1] / z[ok] + k[1, 2]).astype(int)
+    from scipy.ndimage import binary_closing
+
+    hit = np.zeros((h, w), bool)
+    m = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    hit[v[m], u[m]] = True
+    # closing fills the gaps between projected centres without growing the silhouette
+    alpha = (binary_closing(hit, structure=np.ones((3, 3))) | hit).astype(np.float32)
+    return torch.from_numpy(alpha)
+
+
+def _install(monkeypatch, concepts_by_obj, answers, fail_load=None):
+    kf = select_keyframes(N_FRAMES, PROFILES["laptop"].objects_keyframes)
+    vision = FakeVision(concepts_by_obj, answers, kf, fail_load)
+    monkeypatch.setattr(op, "vision_factory", lambda profile: vision, raising=False)
+    monkeypatch.setattr(op, "embed_fn", fake_embed, raising=False)
+    monkeypatch.setattr(op, "visible_fn", lambda splats, vm, K, w, h: np.ones(len(splats.means), bool), raising=False)
+    monkeypatch.setattr(op, "instance_mask_render", fake_render, raising=False)
+    monkeypatch.setattr(op, "CLUSTER_MIN_SIZE", 60, raising=False)
+    return vision
+
+
+def _run(job, profile="laptop"):
+    progress = []
+    count = run_objects(job, PROFILES[profile], lambda p, m=None: progress.append((p, m)))
+    with zipfile.ZipFile(job / "objects.zip") as z:
+        j = json.loads(z.read("objects.json"))
+        ids = np.frombuffer(z.read("objects.bin"), dtype="<u2")
+    return count, j, ids, progress
 
 
 def test_pipeline_builds_structure_furniture_and_items(tmp_path, monkeypatch):
     job = _job(tmp_path)
-    scene = Scene([(CHAIR_LO, CHAIR_HI), (PHONE_LO, PHONE_HI)])
-    # the chair is seen as two tracks (disjoint frames) that must merge; the phone as one track
-    tracker, vlm = _install(
-        monkeypatch, scene,
-        splits={0: [range(0, 24), range(24, 48)], 1: [range(0, 48)]},
-        votes={0: {"chair": 4.0, "stool": 1.0}, 1: {"phone": 2.0, "remote control": 1.0}},
-        answers=["椅子", "椅子", "手机", "手机"],
-    )
-    seen = []
-    count = run_objects(job, PROFILES["laptop"], lambda p, m: seen.append((p, m)))
-    assert tracker.closed and vlm.closed and tracker.frames_seen == N_FRAMES
-    j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
-    assert j["version"] == 3 and j["frames_used"] == N_FRAMES
+    # instances are asked largest first: chair (0.2 m3), door slab (0.15 m3), phone
+    vision = _install(monkeypatch, {1: {"chair": 0.9}, 2: {"phone": 0.8}, 3: {"door": 0.9}}, answers=["椅子", "门", "手机"])
+    count, j, ids, progress = _run(job)
+    assert j["version"] == 3 and j["frames_used"] == min(N_FRAMES, PROFILES["laptop"].objects_keyframes)
     by_label = {o["label"]: o for o in j["objects"]}
-    assert set(by_label) >= {"chair", "phone", "floor", "ceiling", "wall"}
+    assert {"chair", "phone", "door", "floor", "ceiling"} <= set(by_label)
+    assert sum(o["label"] == "wall" for o in j["objects"]) >= 4
     assert count == len(j["objects"])
-    n_walls = len(j["structure"]["walls"])
-    assert 2 <= n_walls <= 4 and sum(o["label"] == "wall" for o in j["objects"]) == n_walls
-    chair, phone = by_label["chair"], by_label["phone"]
-    assert chair["level"] == "furniture" and chair["support"] == "floor"
-    assert chair["views"] == N_FRAMES // 2  # the even (chair-side) frames of both merged tracks
-    assert abs(chair["size"][2] - 0.9) < 0.1 and abs(chair["size"][0] - 0.5) < 0.1
-    assert abs(chair["confidence"] - 0.8) < 1e-6
-    assert phone["level"] == "item" and phone["support"] == f"on:{chair['id']}"
-    for o in j["objects"]:
-        assert o["gaussian_count"] > 0
-    ids = np.frombuffer((job / "objects" / "objects.bin").read_bytes(), "<u2")
-    assert ids.max() == len(j["objects"]) and set(np.unique(ids)) - {0} == {o["id"] for o in j["objects"]}
-    assert j["structure"]["floor_y"] is not None and abs(j["structure"]["floor_y"]) < 0.05
-    assert abs(j["structure"]["ceiling_y"] - 2.6) < 0.05
-    # four asks: chair twice, phone twice, with the size and the place in the prompt
-    assert len(vlm.prompts) == 4 and "放在地面上" in vlm.prompts[0] and "放在家具上" in vlm.prompts[2]
-    msgs = [m for _, m in seen if m]
-    stages = [s for i, s in enumerate(msgs) if i == 0 or msgs[i - 1] != s]
-    assert stages == ["识别物体 (结构)", "识别物体 (跟踪)", "识别物体 (确认)", "识别物体 (归属)"]
-    ps = [p for p, _ in seen]
+    chair, phone, door = by_label["chair"], by_label["phone"], by_label["door"]
+    assert chair["level"] == "furniture" and phone["level"] == "item" and door["level"] == "structure"
+    assert chair["support"] == "floor" and phone["support"] == f"on:{chair['id']}" and door["support"].startswith("wall:")
+    assert abs(chair["size"][2] - 0.9) < 0.1 and chair["views"] >= 3 and 0 < chair["confidence"] <= 1
+    # highlight sets: the chair's Gaussians carry the chair id in scene.splat order, nothing else does
+    assert len(ids) == N_ALL
+    from recon3d.recon.export_splat import load_ply, splat_order
+
+    order = splat_order(load_ply(job / "scene.ply"))
+    true_in_splat = TRUE_OBJ[order]
+    assert (ids[true_in_splat == 1] == chair["id"]).mean() > 0.95
+    assert (ids[true_in_splat == 2] == phone["id"]).mean() > 0.9
+    assert (ids[true_in_splat == 0] == chair["id"]).sum() == 0
+    assert chair["gaussian_count"] == int((ids == chair["id"]).sum())
+    # stages in order, progress monotone, sidecar loaded with the profile's models and closed
+    stages = [m for _, m in progress if m]
+    assert [stages.index(s) for s in (op.STAGE_STRUCTURE, op.STAGE_MASKS, op.STAGE_EMBED, op.STAGE_CLUSTER, op.STAGE_LABEL)] == sorted(
+        stages.index(s) for s in (op.STAGE_STRUCTURE, op.STAGE_MASKS, op.STAGE_EMBED, op.STAGE_CLUSTER, op.STAGE_LABEL))
+    ps = [p for p, _ in progress]
     assert ps == sorted(ps) and ps[-1] == 1.0
-    assert {"objects.json", "objects.bin", f"thumbs/{chair['id']}.jpg"} <= set(zipfile.ZipFile(job / "objects.zip").namelist())
-    Image.open(job / "objects" / "thumbs" / f"{chair['id']}.jpg").verify()
-    assert not (job / "capture").exists()
+    assert vision.loaded == (Path(PROFILES["laptop"].objects_sam3_checkpoint), PROFILES["laptop"].objects_vlm, True) and vision.closed
+    assert len(vision.prompts) == 3 and all("它是下列哪一个" in p for p in vision.prompts)
     log = (job / "log.txt").read_text(encoding="utf-8")
-    assert "structure" in log and "track" in log and "verify" in log and "assign" in log
+    for key in ("objects: structure", "objects: masks", "objects: embed", "objects: cluster", "objects: label", "objects: table"):
+        assert key in log
+    assert not (job / "capture").exists()
+    assert (job / "objects" / "thumbs" / f"{chair['id']}.jpg").is_file()
 
 
 def test_white_door_labelled_cabinet_is_not_in_the_table(tmp_path, monkeypatch):
     job = _job(tmp_path)
-    scene = Scene([(TALL_LO, TALL_HI)])
-    tracker, vlm = _install(monkeypatch, scene, splits={0: [range(0, N_FRAMES)]}, votes={0: {"cabinet": 3.0}}, answers=["柜子", "柜子"])
-    run_objects(job, PROFILES["laptop"], lambda p, m: None)
-    j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
-    assert all(o["level"] == "structure" for o in j["objects"])
-    assert "cabinet" not in {o["label"] for o in j["objects"]}
-
-
-def test_same_slab_voted_door_becomes_a_door(tmp_path, monkeypatch):
-    job = _job(tmp_path)
-    scene = Scene([(TALL_LO, TALL_HI)])
-    tracker, vlm = _install(monkeypatch, scene, splits={0: [range(0, N_FRAMES)]}, votes={0: {"door": 3.0}}, answers=["门", "门"])
-    run_objects(job, PROFILES["laptop"], lambda p, m: None)
-    j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
-    door = [o for o in j["objects"] if o["label"] == "door"]
-    assert len(door) == 1 and door[0]["level"] == "structure"
-    assert door[0]["support"] == "floor" or door[0]["support"].startswith("wall:")  # floor wins the support priority
-    assert door[0]["gaussian_count"] > 0
+    _install(monkeypatch, {3: {"cabinet": 3.0}}, answers=["柜子"])
+    _, j, _, _ = _run(job)
+    assert "cabinet" not in {o["label"] for o in j["objects"]}  # a tall wall-flush slab is a door or nothing
 
 
 def test_unsure_vlm_drops_the_object(tmp_path, monkeypatch):
     job = _job(tmp_path)
-    scene = Scene([(CHAIR_LO, CHAIR_HI)])
-    _install(monkeypatch, scene, splits={0: [range(0, N_FRAMES)]}, votes={0: {"chair": 1.0}}, answers=["椅子", "不确定"])
-    run_objects(job, PROFILES["laptop"], lambda p, m: None)
-    j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
-    assert "chair" not in {o["label"] for o in j["objects"]}
-    # the log says what the VLM answered and how many asks the run cost
-    log = (job / "log.txt").read_text(encoding="utf-8")
-    assert "['椅子', '不确定']" in log and " 3 asks" in log  # furniture: 2 asks; then tried once as an item
+    _install(monkeypatch, {1: {"chair": 1.0}}, answers=["不确定"])
+    _, j, _, _ = _run(job)
+    assert {o["level"] for o in j["objects"]} == {"structure"}
 
 
-def test_merge_module_is_gone():
-    with pytest.raises(ImportError):
-        import recon3d.objects.merge  # noqa: F401
+def test_dump_env_writes_features_and_clusters(tmp_path, monkeypatch):
+    job = _job(tmp_path)
+    _install(monkeypatch, {1: {"chair": 1.0}}, answers=["椅子"])
+    monkeypatch.setenv(op.DUMP_ENV, "1")
+    _run(job)
+    assert np.load(job / "feat.npy").shape == (N_ALL, 16)
+    assert np.load(job / "clusters.npy").shape == (N_ALL,)
 
 
-def test_profiles_carry_objects_models():
+def test_sidecar_checkpoint_error_propagates_and_closes(tmp_path, monkeypatch):
+    from recon3d.jobs.worker import SAM3_CHECKPOINT_MESSAGE, objects_failure_message
+
+    job = _job(tmp_path)
+    vision = _install(monkeypatch, {1: {"chair": 1.0}}, answers=[], fail_load=VisionError("checkpoint", "CheckpointMissing: /x/sam3.pt"))
+    with pytest.raises(VisionError) as exc:
+        run_objects(job, PROFILES["laptop"], lambda p, m=None: None)
+    assert vision.closed
+    assert objects_failure_message(exc.value, "j") == SAM3_CHECKPOINT_MESSAGE
+    assert objects_failure_message(VisionError("download", "x"), "j") == "模型下载失败，请检查网络"
+    assert objects_failure_message(VisionError("oom", "x"), "j") == "显存不足，请降低分辨率或改用服务器"
+    assert "log.txt" in objects_failure_message(VisionError("timeout", "x"), "j")
+
+
+def test_profiles_carry_v3_objects_settings():
     lap, srv = PROFILES["laptop"], PROFILES["server"]
-    assert lap.objects_detector == "IDEA-Research/grounding-dino-tiny" and lap.objects_sam == "facebook/sam2.1-hiera-small"
-    assert lap.objects_vlm == "Qwen/Qwen2.5-VL-3B-Instruct" and lap.objects_vlm_4bit is True
-    assert srv.objects_detector == "IDEA-Research/grounding-dino-base" and srv.objects_sam == "facebook/sam2.1-hiera-large"
-    assert srv.objects_vlm == "Qwen/Qwen2.5-VL-7B-Instruct" and srv.objects_vlm_4bit is False
-    assert srv.objects_resident_min_free_gb == 30.0
+    assert lap.objects_vlm == "Qwen/Qwen3-VL-4B-Instruct" and lap.objects_vlm_4bit and lap.objects_keyframes == 80 and lap.objects_embed_steps == 1500
+    assert srv.objects_vlm == "Qwen/Qwen3-VL-8B-Instruct" and not srv.objects_vlm_4bit and srv.objects_keyframes == 200 and srv.objects_embed_steps == 3000
+    assert srv.objects_sam3_checkpoint.endswith("sam3.pt")
+    for name in ("objects_detector", "objects_sam", "objects_resident_min_free_gb"):
+        assert not hasattr(srv, name)
 
 
-def test_door_voted_slab_failing_geometry_is_dropped_not_degraded(tmp_path, monkeypatch):
-    """Spec §4.1: a door/window candidate that fails the geometric gate is dropped, never relabelled
-    (review finding #4). A slab floating 0.4 m above the floor fails the door gate; the window gate
-    passes, so one structure ask happens; an unsure VLM must end it there — no furniture/item asks."""
-    job = _job(tmp_path)
-    lo, hi = TALL_LO + np.array([0, 0.4, 0]), TALL_HI + np.array([0, 0.4, 0])
-    scene = Scene([(lo, hi)])
-    tracker, vlm = _install(monkeypatch, scene, splits={0: [range(0, N_FRAMES)]}, votes={0: {"door": 3.0, "cabinet": 1.0}}, answers=["不确定", "柜子", "柜子"])
-    run_objects(job, PROFILES["laptop"], lambda p, m: None)
-    j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
-    assert len(vlm.prompts) == 1 and "窗" in vlm.prompts[0]
-    assert "cabinet" not in {o["label"] for o in j["objects"]}
+def test_v2_modules_are_gone():
+    import importlib
 
-
-def test_vlm_asks_are_capped_by_segment_budget(tmp_path, monkeypatch):
-    job = _job(tmp_path)
-    monkeypatch.setattr(op, "MAX_VERIFY_SEGMENTS", 1)
-    scene = Scene([(CHAIR_LO, CHAIR_HI), (PHONE_LO, PHONE_HI)])
-    tracker, vlm = _install(
-        monkeypatch, scene, splits={0: [range(0, N_FRAMES)], 1: [range(0, N_FRAMES)]},
-        votes={0: {"chair": 4.0}, 1: {"phone": 2.0}}, answers=["椅子", "椅子", "手机", "手机"],
-    )
-    run_objects(job, PROFILES["laptop"], lambda p, m: None)
-    j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
-    assert len(vlm.prompts) == 2  # only the longest-tracked segment was put to the VLM
-    assert "chair" in {o["label"] for o in j["objects"]} and "phone" not in {o["label"] for o in j["objects"]}
-    assert "budget" in (job / "log.txt").read_text(encoding="utf-8")
+    for mod in ("track", "segments", "detect", "render_depth", "verify", "vlm"):
+        with pytest.raises(ImportError):
+            importlib.import_module(f"recon3d.objects.{mod}")

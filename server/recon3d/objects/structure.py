@@ -2,8 +2,7 @@
 
 World frame is ARCore's: +Y up, poses gravity-aligned. Floor / ceiling are peaks of the height
 histogram, walls are vertical planes found by RANSAC (a vertical plane is a line in the top view,
-so pairs of points suffice). `gaussian_points` turns scene.ply into the input cloud; the older
-`depth_point_cloud` (v2, rendered depth) stays until the v2 pipeline is removed."""
+so pairs of points suffice). `gaussian_points` turns scene.ply into the input cloud."""
 from __future__ import annotations
 
 import logging
@@ -100,28 +99,6 @@ def _voxel_dedup(pts: np.ndarray, voxel_m: float) -> np.ndarray:
     packed = (keys[:, 0] << 42) | (keys[:, 1] << 21) | keys[:, 2]
     _, first = np.unique(packed, return_index=True)
     return pts[np.sort(first)]
-
-
-def depth_point_cloud(depths, Ks_small: np.ndarray, c2w_cv: np.ndarray, voxel_m: float = 0.03, stride: int = 4) -> np.ndarray:
-    """World points (float32) from rendered depth maps (every stride-th pixel), deduplicated on a voxel
-    grid per frame and once more over all frames, so 1100 frames never hold 30 M raw points at once."""
-    out = []
-    for depth, K, c2w in zip(depths, Ks_small, c2w_cv):
-        d = np.asarray(depth)[::stride, ::stride]
-        vs, us = np.nonzero(d > 0)
-        if len(vs) == 0:
-            continue
-        z = d[vs, us].astype(np.float64)
-        us = us * stride + 0.5
-        vs = vs * stride + 0.5
-        x = (us - K[0, 2]) / K[0, 0] * z
-        y = (vs - K[1, 2]) / K[1, 1] * z
-        cam = np.stack([x, y, z, np.ones_like(z)], axis=1)
-        world = (cam @ np.asarray(c2w, dtype=np.float64).T)[:, :3]
-        out.append(_voxel_dedup(world, voxel_m).astype(np.float32))
-    if not out:
-        return np.zeros((0, 3), dtype=np.float32)
-    return _voxel_dedup(np.concatenate(out), voxel_m)
 
 
 def gaussian_points(
@@ -247,6 +224,8 @@ def fit_room(
     iters: int = 300,
     max_walls: int = 8,
     wall_min_len_m: float = 1.5,
+    floor_min_frac: float = 0.03,
+    wall_min_frac: float = 0.02,
     ransac_points: int = 200_000,
     seed: int = 0,
 ) -> Room:
@@ -263,7 +242,8 @@ def fit_room(
         return Room(None, None, [])
 
     # --- floor / ceiling ---
-    min_count = min_floor_area_m2 / area_per_pt
+    # dense clouds: a floor is at least min_floor_area_m2 of cells; sparse ones (few Gaussians): 3 % of the points
+    min_count = min(min_floor_area_m2 / area_per_pt, max(50.0, floor_min_frac * len(pts)))
     cam_min, cam_max = float(cams[:, 1].min()), float(cams[:, 1].max())
     floor_y = _height_peak(pts[:, 1], None, cam_min - 0.3, inlier_m, min_count, "lowest")
     ceiling_y = _height_peak(pts[:, 1], cam_max + 0.3, None, inlier_m, min_count, "highest")
@@ -287,7 +267,7 @@ def fit_room(
             break
         n, d, _ = fit
         inl = np.abs(remaining @ n + d) < wall_inlier_m
-        if inl.sum() * area_per_pt < min_wall_area_m2:
+        if inl.sum() < min(min_wall_area_m2 / area_per_pt, max(50.0, wall_min_frac * len(pts))):
             break
         q = remaining[inl]
         remaining = remaining[~inl]
