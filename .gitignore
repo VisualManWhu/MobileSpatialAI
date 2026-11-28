@@ -20,3 +20,6 @@ android/.idea/
 
 # viewer web bundle sources (built output in android/app/src/main/assets/viewer is committed)
 android/viewer-web/node_modules/
+
+# Model checkpoints kept next to the repo (SAM 3 sam3.pt etc.); not versioned
+/checkpoints/
