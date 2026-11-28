@@ -93,3 +93,29 @@ def test_write_objects_produces_json_bin_and_zip(tmp_path):
     assert j["relations"] == [{"a": 1, "rel": "on", "b": 2}]
     assert (out / "objects.bin").read_bytes() == table.encode_ids(ids)
     assert sorted(zipfile.ZipFile(zpath).namelist()) == ["objects.bin", "objects.json", "thumbs/1.jpg"]
+
+
+def test_every_entry_has_a_sam3_concept_phrase():
+    """v3: the English name doubles as the SAM 3 concept prompt unless a more specific noun phrase
+    is given (spec 2026-11-28 §3.2); phrases are short, lower-case, unique."""
+    for e in vocab.VOCAB:
+        assert e.concept and e.concept == e.concept.lower().strip()
+        assert len(e.concept.split()) <= 3, e.concept
+    phrases = vocab.concepts()
+    assert len(phrases) == len(set(phrases))
+    assert "potted plant" in phrases and "plant" not in phrases
+    assert vocab.entry("chair").concept == "chair"
+
+
+def test_entries_for_concept_maps_phrase_back_to_entries():
+    assert [e.en for e in vocab.entries_for_concept("table")] == ["table"]
+    assert [e.en for e in vocab.entries_for_concept("potted plant")] == ["plant"]
+    assert vocab.entries_for_concept("unicorn") == []
+
+
+def test_candidates_size_tolerance_is_configurable():
+    # 0.74 m high, 0.5 m across: chair (h 0.7-1.3, l 0.4-0.8) fits; a 0.84 m seat only with the looser v3 tolerance
+    assert "chair" in [e.en for e in vocab.candidates((0.5, 0.4, 0.74), "none", "furniture")]
+    tight = [e.en for e in vocab.candidates((0.84, 0.4, 0.74), "none", "furniture", size_tol_m=0.03)]
+    loose = [e.en for e in vocab.candidates((0.84, 0.4, 0.74), "none", "furniture", size_tol_m=0.05)]
+    assert "chair" not in tight and "chair" in loose

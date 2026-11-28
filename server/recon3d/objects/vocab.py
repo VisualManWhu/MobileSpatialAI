@@ -22,10 +22,11 @@ class VocabEntry:
     l_min: float  # longest horizontal side range, metres
     l_max: float
     supports: frozenset[str]  # subset of {floor, wall, ceiling, on}
+    concept: str = ""  # SAM 3 concept prompt (short noun phrase); "" means the English name
 
 
-def _e(en, zh, level, h, l, *supports) -> VocabEntry:
-    return VocabEntry(en, zh, level, h[0], h[1], l[0], l[1], frozenset(supports))
+def _e(en, zh, level, h, l, *supports, concept: str | None = None) -> VocabEntry:
+    return VocabEntry(en, zh, level, h[0], h[1], l[0], l[1], frozenset(supports), concept or en)
 
 
 # fmt: off
@@ -76,7 +77,7 @@ VOCAB: list[VocabEntry] = [
     _e("backpack", "背包", "item", (0.25, 0.6), (0.2, 0.45), ON, FLOOR),
     _e("lamp", "灯", "item", (0.15, 0.8), (0.1, 0.5), ON, FLOOR, CEILING, WALL),
     _e("ceiling light", "吸顶灯", "item", (0.05, 0.6), (0.2, 1.2), CEILING),
-    _e("plant", "植物", "item", (0.1, 2.0), (0.1, 1.2), ON, FLOOR),
+    _e("plant", "植物", "item", (0.1, 2.0), (0.1, 1.2), ON, FLOOR, concept="potted plant"),
     _e("vase", "花瓶", "item", (0.1, 0.6), (0.05, 0.3), ON, FLOOR),
     _e("pen", "笔", "item", (0.005, 0.03), (0.1, 0.2), ON),
     _e("pillow", "枕头", "item", (0.05, 0.3), (0.3, 0.8), ON, FLOOR),
@@ -99,6 +100,18 @@ VOCAB: list[VocabEntry] = [
 _BY_EN = {e.en: e for e in VOCAB}
 
 
+def concepts() -> list[str]:
+    """Unique SAM 3 concept phrases in vocabulary order (one prompt per phrase per keyframe)."""
+    seen: dict[str, None] = {}
+    for e in VOCAB:
+        seen.setdefault(e.concept, None)
+    return list(seen)
+
+
+def entries_for_concept(phrase: str) -> list[VocabEntry]:
+    return [e for e in VOCAB if e.concept == phrase]
+
+
 def entry(en: str) -> VocabEntry:
     return _BY_EN[en]
 
@@ -116,13 +129,13 @@ def support_kind(support: str) -> str:
     return support.split(":", 1)[0]
 
 
-def candidates(size_lwh: tuple[float, float, float], support: str, level: Level) -> list[VocabEntry]:
-    """Entries of `level` whose size range contains the segment's height and longest side and whose
-    supports allow where it rests; `none` support matches every entry."""
+def candidates(size_lwh: tuple[float, float, float], support: str, level: Level, size_tol_m: float = SIZE_TOL_M) -> list[VocabEntry]:
+    """Entries of `level` whose size range contains the segment's height and longest side (within
+    size_tol_m) and whose supports allow where it rests; `none` support matches every entry."""
     l, w, h = size_lwh
     longest = max(l, w)
     kind = support_kind(support)
-    t = SIZE_TOL_M
+    t = size_tol_m
     return [
         e
         for e in by_level(level)
