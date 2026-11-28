@@ -115,7 +115,8 @@ def cluster_embeddings(
     ratio = len(fit_idx) / len(idx)
     mcs = max(20, int(round(min_cluster_size * ratio)))
     ms = max(5, int(round(min_samples * ratio)))
-    raw = HDBSCAN(min_cluster_size=mcs, min_samples=ms).fit_predict(feat[fit_idx])
+    # allow_single_cluster: a scene with one object must not come back as all noise
+    raw = HDBSCAN(min_cluster_size=mcs, min_samples=ms, allow_single_cluster=True).fit_predict(feat[fit_idx])
     ids, counts = np.unique(raw[raw >= 0], return_counts=True)
     if len(ids) == 0:
         return labels
