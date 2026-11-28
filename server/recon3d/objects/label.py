@@ -297,7 +297,7 @@ def shared_fraction(item_pts: np.ndarray, furn_pts: np.ndarray, radius: float = 
     return float(np.isfinite(d).mean())
 
 
-def harmony_filter(labeled: list[Labeled], means: np.ndarray, room: Room) -> list[Labeled]:
+def harmony_filter(labeled: list[Labeled], means: np.ndarray, room: Room, enforce_walls: bool = True) -> list[Labeled]:
     """v2 §4.3 last gate: furniture IoU > 0.3 keeps the larger; an item sharing most of its Gaussians
     with a furniture piece is part of it; nothing outside the walls (two or more); a tall wall-flush
     slab is a door / window or nothing."""
@@ -320,7 +320,7 @@ def harmony_filter(labeled: list[Labeled], means: np.ndarray, room: Room) -> lis
                 continue
         out.append(v)
     keep = out
-    if len(room.walls) >= 2:
+    if enforce_walls and len(room.walls) >= 2:
         keep = [v for v in keep if bool(room.inside_xz(v.inst.center[None], OUTSIDE_MARGIN_M)[0])]
     keep = [
         v for v in keep
@@ -343,6 +343,7 @@ def label_instances(
     ask: Ask,
     *,
     log_fn: Callable[[str], None] | None = None,
+    enforce_walls: bool = True,
 ) -> tuple[list[Labeled], int]:
     """Votes, size gate, one VLM ask per instance (furniture-sized first), door/window geometry,
     supports, harmony. Returns (kept, asks)."""
@@ -384,6 +385,6 @@ def label_instances(
             c.support = support_of(c.inst, pts, room, furniture)
         kept.append(c)
     before = len(kept)
-    kept = harmony_filter(kept, means, room)
+    kept = harmony_filter(kept, means, room, enforce_walls=enforce_walls)
     say(f"label: {len(instances)} instances -> {len(chosen)} confirmed, {before - len(kept)} dropped by harmony, {asks} asks")
     return kept, asks

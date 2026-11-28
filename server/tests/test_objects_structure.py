@@ -211,3 +211,22 @@ def test_short_vertical_strips_are_not_walls():
     pts = np.concatenate([floor, strip]) + rng.normal(0, 0.004, (len(floor) + len(strip), 3))
     room = fit_room(pts, np.array([[0.0, 1.4, 0.0]]))
     assert room.walls == []
+
+
+def test_partition_with_cameras_on_both_sides_is_not_a_wall():
+    """A row of desks / a glass partition through the office is a long vertical plane, but the camera
+    path crosses it; a room wall has every camera on one side (lab run 11-28 found six such planes)."""
+    rng = np.random.default_rng(4)
+    x, y = _grid(X0, X1, 0.0, CEIL)
+    partition = np.stack([x, y, np.zeros_like(x)], 1)  # z = 0, through the middle of the 4 x 5 m room
+    pts = np.concatenate([box_room(), partition + rng.normal(0, 0.005, partition.shape)])
+    cams = np.array([[0.0, 1.4, -1.5], [0.0, 1.4, 1.5], [1.0, 1.4, -1.0], [-1.0, 1.4, 1.0]])
+    room = fit_room(pts, cams)
+    assert len(room.walls) == 4
+    assert all(abs(w.d) > 1.5 for w in room.walls)  # the real walls are 2 and 2.5 m from the origin
+    assert room.encloses(cams)
+    # a room whose "walls" leave the cameras outside is not trusted
+    bogus = Room(0.0, None, [Wall(1, np.array([0.0, 0.0, 1.0]), -5.0, np.array([1.0, 0.0, 0.0]), (-2, 2, 0, 2.6)),
+                             Wall(2, np.array([0.0, 0.0, 1.0]), -6.0, np.array([1.0, 0.0, 0.0]), (-2, 2, 0, 2.6))])
+    assert not bogus.encloses(cams)
+    assert not Room(0.0, None, []).encloses(cams)

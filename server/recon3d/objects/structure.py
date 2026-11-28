@@ -71,6 +71,13 @@ class Room:
         """Signed distance in metres, positive on the room side of the wall."""
         return np.asarray(p, dtype=np.float64) @ wall.normal + wall.d
 
+    def encloses(self, cam_positions: np.ndarray, margin_m: float = 0.3, frac: float = 0.9) -> bool:
+        """True when the walls are worth trusting as the room boundary: at least `frac` of the camera
+        positions are inside them. With fewer than two walls there is no boundary to trust."""
+        if len(self.walls) < 2:
+            return False
+        return bool(self.inside_xz(np.atleast_2d(cam_positions), margin_m).mean() >= frac)
+
     def inside_xz(self, p: np.ndarray, margin_m: float) -> np.ndarray:
         """True for points not farther than margin_m behind any wall *they face*: a wall only judges
         points whose in-plane position falls within its own extent (plus margin), so an L-shaped room
@@ -226,6 +233,8 @@ def fit_room(
     wall_min_len_m: float = 1.5,
     floor_min_frac: float = 0.03,
     wall_min_frac: float = 0.02,
+    cam_side_frac: float = 0.95,
+    cam_side_margin_m: float = 0.3,
     ransac_points: int = 200_000,
     seed: int = 0,
 ) -> Room:
@@ -260,7 +269,7 @@ def fit_room(
     # --- walls: RANSAC on a subsample, inliers and extent from the full cloud ---
     raw: list[tuple[np.ndarray, float, np.ndarray]] = []
     rejected = 0
-    while len(remaining) >= 3 and len(raw) < max_walls + 4 and rejected < 4:
+    while len(remaining) >= 3 and len(raw) < max_walls + 4 and rejected < 8:
         sub = remaining if len(remaining) <= ransac_points else remaining[rng.choice(len(remaining), ransac_points, replace=False)]
         fit = _ransac_vertical(sub, wall_inlier_m, iters, rng)
         if fit is None:
@@ -274,6 +283,15 @@ def fit_room(
         along = q @ np.array([-n[2], 0.0, n[0]])
         if np.percentile(along, 98) - np.percentile(along, 2) < wall_min_len_m:
             rejected += 1  # a planar strip (cabinet side, door leaf), not a wall; keep searching
+            continue
+        # a room wall has the whole camera path on one side; a row of desks, a partition or a
+        # window plane through the middle of an office has cameras on both sides (lab run 11-28:
+        # six such "walls" put every camera outside and the harmony filter dropped the objects)
+        side = cams @ n + d
+        if side.mean() < 0:
+            side = -side
+        if (side > -cam_side_margin_m).mean() < cam_side_frac:
+            rejected += 1
             continue
         raw.append((n, d, q))
     # merge near-coplanar planes

@@ -204,3 +204,11 @@ def test_door_window_geometry_gate():
     assert label.door_window_ok(floating, pf, entry("window"), room)
     inside, pi = _inst(3, [-0.5, 0.0, 0.0], [0.4, 2.0, 0.05], n=600)  # not in any wall
     assert not label.door_window_ok(inside, pi, entry("door"), room)
+
+
+def test_outside_walls_rule_is_skipped_when_walls_are_not_trusted():
+    outside, pout = _inst(3, [3.0, 0.0, 0.0], [3.5, 0.9, 0.5], seed=2)
+    means = _scene([(outside, pout)])
+    labeled = [Labeled(outside, entry("chair"), "floor", 1.0, Vote())]
+    assert harmony_filter(labeled, means, _room()) == []
+    assert len(harmony_filter(labeled, means, _room(), enforce_walls=False)) == 1

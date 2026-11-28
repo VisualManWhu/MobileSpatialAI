@@ -36,6 +36,7 @@ STAGE_LABEL = "识别物体 (确认)"
 STRUCTURE_ZH = {"floor": "地面", "ceiling": "天花板", "wall": "墙面"}
 LEVEL_ORDER = {"structure": 0, "furniture": 1, "item": 2}
 CLUSTER_MIN_SIZE = cluster_mod.MIN_CLUSTER_SIZE
+CLUSTER_MAX_FIT = 100_000  # HDBSCAN on 172k x 16 took 190 s (lab run 11-28); the rest joins by nearest centre
 DUMP_ENV = "RECON3D_DUMP_OBJECTS"
 
 # Injection points for tests (the real ones need the GPU and the sidecar).
@@ -95,7 +96,9 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         pts = gaussian_points(means, opac)
         room = fit_room(pts, c2w[:, :3, 3])
         on_progress(0.10, STAGE_STRUCTURE)
-        log(f"structure {len(pts)} points, floor={room.floor_y}, ceiling={room.ceiling_y}, {len(room.walls)} walls, {time.monotonic() - t0:.1f}s")
+        walls_ok = room.encloses(c2w[:, :3, 3])
+        log(f"structure {len(pts)} points, floor={room.floor_y}, ceiling={room.ceiling_y}, {len(room.walls)} walls"
+            f"{'' if walls_ok or not room.walls else ' (cameras not enclosed: walls not used as a boundary)'}, {time.monotonic() - t0:.1f}s")
 
         # --- SAM 3 masks on keyframes (0.10 -> 0.40) ---
         t0 = time.monotonic()
@@ -142,7 +145,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         hits = cluster_mod.mask_hits(means, keyframes, viewmats, Ks_t, visible_in)
         cand = cluster_mod.candidate_mask(opac, hits)
         on_progress(0.78, STAGE_CLUSTER)
-        labels = cluster_mod.cluster_embeddings(feat_np, cand, min_cluster_size=CLUSTER_MIN_SIZE)
+        labels = cluster_mod.cluster_embeddings(feat_np, cand, min_cluster_size=CLUSTER_MIN_SIZE, max_fit=CLUSTER_MAX_FIT)
         n_raw = int(labels.max())
         labels = cluster_mod.split_disconnected(means, labels, min_part=CLUSTER_MIN_SIZE)
         n_split = int(labels.max())
@@ -165,7 +168,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             img.save(ask_img, quality=90)
             return client.ask(ask_img, prompt)
 
-        kept, asks = label_mod.label_instances(instances, keyframes, room, means, kf_frames, viewmats, ask, log_fn=log)
+        kept, asks = label_mod.label_instances(instances, keyframes, room, means, kf_frames, viewmats, ask, log_fn=log, enforce_walls=walls_ok)
         client.close()
         client = None
         kept.sort(key=lambda lb: (LEVEL_ORDER[lb.entry.level], -label_mod.volume(lb.inst)))
