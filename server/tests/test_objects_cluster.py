@@ -167,3 +167,14 @@ def test_fill_by_proximity_adds_nearby_faint_gaussians_but_not_the_floor():
     assert (out[1000:] == 0).all()
     too_faint = fill_by_proximity(means, np.where(opac < 0.5, 0.05, opac), labels, radius_m=0.02, min_opacity=0.1)
     assert (too_faint[500:600] == 0).all()
+
+
+def test_cluster_thresholds_scale_with_the_subsample():
+    """A 400-point cluster must survive when only half of the candidates are fitted."""
+    rng = np.random.default_rng(9)
+    feat, truth = _features(rng, sizes=(2000, 400), noise=1600)
+    cand = np.ones(len(feat), bool)
+    labels = cluster_embeddings(feat, cand, min_cluster_size=300, min_samples=20, max_fit=2000)
+    found = sorted(set(labels[labels > 0]))
+    assert found == [1, 2]
+    assert (labels[truth == 2] > 0).mean() > 0.9

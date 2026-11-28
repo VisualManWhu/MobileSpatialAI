@@ -100,7 +100,12 @@ def cluster_embeddings(
         return labels
     rng = np.random.default_rng(seed)
     fit_idx = idx if len(idx) <= max_fit else np.sort(rng.choice(idx, max_fit, replace=False))
-    raw = HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples).fit_predict(feat[fit_idx])
+    # the thresholds are meant per object in the full candidate set; on a subsample they shrink with it,
+    # else a 400-Gaussian tissue box vanishes when only 58 % of the candidates are fitted (lab run 11-28)
+    ratio = len(fit_idx) / len(idx)
+    mcs = max(20, int(round(min_cluster_size * ratio)))
+    ms = max(5, int(round(min_samples * ratio)))
+    raw = HDBSCAN(min_cluster_size=mcs, min_samples=ms).fit_predict(feat[fit_idx])
     ids, counts = np.unique(raw[raw >= 0], return_counts=True)
     if len(ids) == 0:
         return labels
