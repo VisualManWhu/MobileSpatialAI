@@ -54,7 +54,7 @@ v3：**身份在 3D 里定**。在训好的高斯上再学一个实例嵌入，�
 ### 3.2 分割层：SAM 3 关键帧概念掩码
 
 - **关键帧**：按时间等距取，目标 **200 帧**（不足 200 全取）；每帧长边缩到 1008 px（SAM 3 的训练分辨率）。
-- **模型**：`facebook/sam3`（0.9B，图像模式 `Sam3Model` + `Sam3Processor`）。每帧先算一次视觉嵌入，再对词表全部概念逐个提示（60 类，提示共用嵌入，单帧约 60 次解码）；`threshold = 0.5`，`mask_threshold = 0.5`。
+- **模型**：SAM 3（0.9B），用 Meta 官方 `sam3` 包的图像模式（`build_sam3_image_model(checkpoint_path=…)` + `Sam3Processor.set_image / set_text_prompt`），权重用仓库旁的 `checkpoints/sam3/3c879f3/sam3.pt`（用户已下载；路径可配置）。每帧先算一次视觉嵌入，再对词表全部概念逐个提示（60 类，提示共用嵌入，单帧约 60 次解码）；`threshold = 0.5`，`mask_threshold = 0.5`。
 - **去重**：同一帧里两个概念的掩码 IoU > 0.8（如 table / desk 同时命中）合并为一个掩码，保留两个概念的得分供投票；掩码面积 < 0.1% 画面丢弃。
 - **保存**：每帧的掩码按 1/4 分辨率存成 `uint8` 标签图（0 = 无，1…K = 该帧第 K 个掩码，K ≤ 255）+ 每个掩码的 `{concept: score}`。200 帧 × 1008×567/16 ≈ 7 MB，留在内存，训练完即丢。
 - 只用图像模式、不用视频模式：我们不需要 2D 跟踪，跨帧一致性由 3.3 在 3D 里给出；视频模式的 id 一致性反而是我们不想依赖的东西。
@@ -103,8 +103,8 @@ v3：**身份在 3D 里定**。在训好的高斯上再学一个实例嵌入，�
   - 删除 `track.py`、`segments.py`、`detect.py`、`render_depth.py`、`verify.py`（提示词和和谐检查并入 `label.py`）。
   - 沿用 `vocab.py`（加一列 `concept`：给 SAM 3 的英文短语，默认等于 `en`）、`thumbs.py`、`relations.py`、`table.py`。
 - `Profile`：`objects_detector`、`objects_sam` 删除；新增 `objects_segmenter = "facebook/sam3"`、`objects_keyframes = 200`、`objects_embed_steps = 3000`；`objects_vlm` 改为 `Qwen/Qwen3-VL-8B-Instruct`（server）/ `Qwen/Qwen3-VL-4B-Instruct` 4-bit（laptop）。laptop 档位：关键帧 80、训练 1500 步、模型串行加载；能跑通链路，质量不作承诺。
-- **依赖（独立的视觉子进程）**：SAM 3 要 `transformers >= 5`，而 5.x 要 Python ≥ 3.11、torch ≥ 2.6；服务端主环境被 gsplat 的预编译轮子锁在 Python 3.10 + torch 2.4.1（gsplat 官方索引只有 pt20–pt24 的 cp310 轮子，工作站没有 nvcc 不能自己编）。因此 SAM 3 和 Qwen3-VL 放进**独立的子环境** `server/vision/`（Python 3.12、torch 2.8 cu128、transformers ≥ 5.12，uv 管理，`install.sh` 一并同步），主进程在识别任务开始时拉起子进程 `recon3d-vision`，stdin/stdout 走 JSON 行协议（`masks` / `ask` / `quit`），图像和掩码标签图经任务工作目录的文件交换，任务结束即退出释放显存。主环境里不再有物体识别对 transformers 的用法（Depth Anything 仍在主环境，不动）。嵌入训练、聚类、投票留在主环境（要用 gsplat）。主环境新增 `scikit-learn >= 1.3`（HDBSCAN）。
-- **权重**：`facebook/sam3` 是 gated，需用户在 Hugging Face 上同意许可，服务器上 `huggingface-cli login` 一次；`predownload_models.sh server` 增加 SAM 3 和 Qwen3-VL-8B（约 20 GB）。`docs/setup/02-server-lab.md` 写明。
+- **依赖（独立的视觉子进程）**：SAM 3 官方包要 Python ≥ 3.12、torch ≥ 2.7（transformers 里的 SAM 3 同样要 5.x / torch ≥ 2.6）；服务端主环境被 gsplat 的预编译轮子锁在 Python 3.10 + torch 2.4.1（gsplat 官方索引只有 pt20–pt24 的 cp310 轮子，工作站没有 nvcc 不能自己编）。因此 SAM 3 和 Qwen3-VL 放进**独立的子环境** `server/vision/`（Python 3.12、torch 2.8 cu128、`sam3` 官方包（git 依赖）、transformers ≥ 4.57 供 Qwen3-VL，uv 管理，`install.sh` 一并同步），主进程在识别任务开始时拉起子进程 `recon3d-vision`，stdin/stdout 走 JSON 行协议（`masks` / `ask` / `quit`），图像和掩码标签图经任务工作目录的文件交换，任务结束即退出释放显存。主环境里不再有物体识别对 transformers 的用法（Depth Anything 仍在主环境，不动）。嵌入训练、聚类、投票留在主环境（要用 gsplat）。主环境新增 `scikit-learn >= 1.3`（HDBSCAN）。
+- **权重**：SAM 3 的 `sam3.pt`（3.4 GB，Hugging Face 上 gated）由用户手动放到 `checkpoints/sam3/<rev>/sam3.pt`，`Profile.objects_sam3_checkpoint` 指向它，服务器不需要 Hugging Face 登录；Qwen3-VL-8B 不 gated，`predownload_models.sh server` 在子环境里下载（约 17 GB）。`docs/setup/02-server-lab.md` 写明。`checkpoints/` 不入库。
 - **显存**：SAM 3 ≈ 4 GB、Qwen3-VL-8B ≈ 17 GB、嵌入训练 ≈ 3 GB（含渲染）、聚类在 CPU。三者可同时常驻；`objects_resident_min_free_gb` 规则保留（不足 30 GB 空闲时串行加载）。跑完全部释放。
 - 失败文案不变：显存不足 / 模型下载失败 / 识别失败。新增一条：SAM 3 权重未授权 → "模型未授权，请在服务器上登录 Hugging Face 并同意 SAM 3 许可"。
 
@@ -142,5 +142,5 @@ v3：**身份在 3D 里定**。在训好的高斯上再学一个实例嵌入，�
 - **SAM 3 对小物件的召回**：1008 px 下手机、鼠标可能漏。备选：物品层概念在 2× 放大的中心裁剪上再跑一遍（只对家具簇的上表面区域）。先按不做验收，不够再加。
 - **嵌入不收敛 / 簇边界糊**：先看 `RECON3D_DUMP_OBJECTS` 导出的簇；调 δ、`min_cluster_size`；最坏情况加大维度到 32、步数到 5000（仍在预算内）。
 - **两套 torch 共用一张卡**：子进程常驻时 SAM 3 + Qwen3-VL ≈ 21 GB，主进程嵌入训练 ≈ 3 GB，合计远低于 48 GB；重建和识别在 worker 单队列里串行，不会同时跑。子进程异常退出或协议超时 → 主进程按"识别失败"处理并把子进程 stderr 写进 `log.txt`。
-- **SAM 3 在 transformers 里的最低版本**：文档从 v5.12 起有 `sam3` 页面，子环境锁 `>= 5.12`；第一个任务用真机验证一次图像模式的接口（`Sam3Model` / `Sam3Processor` / `post_process_instance_segmentation`），接口若有出入以实测为准、改封装不改设计。
+- **SAM 3 官方包的接口**：第一个任务用真机验证图像模式（`set_image` 后对同一 `inference_state` 多次 `set_text_prompt` 是否复用图像嵌入；不复用则改走 `examples/sam3_image_batched_inference.ipynb` 的多查询 `Datapoint` 路径），接口若有出入以实测为准、改封装不改设计。SAM 3.1（`facebook/sam3.1`，跟踪更快）对图像模式无区别，先不换。
 - **HDBSCAN 在 30 万 × 16 维上的耗时**：sklearn 实现约 20–60 s；超预算换 `fast_hdbscan` 或先 k-means 到 2000 中心再 HDBSCAN。
