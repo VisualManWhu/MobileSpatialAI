@@ -1,13 +1,14 @@
-"""Instances from the per-Gaussian embeddings (spec 2026-11-28 §3.4).
+"""Instances from the surface points (spec 2026-11-28 §3.4, v3.1).
 
-Candidates = solid Gaussians whose centre fell on a SAM 3 mask in at least min_hits keyframes where
-they were visible; HDBSCAN on their features gives the clusters; a cluster that is two separate
-3D blobs is split; each cluster's Gaussians are the object's highlight set and define its box.
+Clustering runs on the visible-surface point cloud (surface.py): every point has one position and one
+feature, so HDBSCAN on [feature, position] partitions space the way instance segmentation needs. A
+cluster that is two separate 3D blobs is split; each cluster's points define the object's box and its
+per-keyframe mask (by projection); Gaussians are only labelled at the very end, by their nearest
+labelled surface point, for highlighting and export.
 """
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -25,7 +26,6 @@ POS_WEIGHT = 1.0  # metres -> feature units; one margin per metre
 SPLIT_VOXEL_M = 0.05
 SPLIT_GAP_M = 0.3
 SPLIT_MIN_PART = 300
-MASK_ALPHA = 0.5
 
 
 @dataclass
@@ -37,43 +37,6 @@ class Instance:
     bbox_max: np.ndarray  # [3], 98th percentile
     size_lwh: tuple[float, float, float]  # gravity frame: l >= w horizontal, h vertical
     frame_masks: dict[int, np.ndarray] = field(default_factory=dict)  # keyframe idx -> bool [lh, lw]
-
-
-# ---- candidates -------------------------------------------------------------------------------
-
-
-def project(means: np.ndarray, viewmat: np.ndarray, K: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pixel u, v and camera depth z of world points (OpenCV camera, z forward)."""
-    cam = means @ viewmat[:3, :3].T + viewmat[:3, 3]
-    z = cam[:, 2]
-    safe = np.where(np.abs(z) > 1e-6, z, 1e-6)
-    u = K[0, 0] * cam[:, 0] / safe + K[0, 2]
-    v = K[1, 1] * cam[:, 1] / safe + K[1, 2]
-    return u, v, z
-
-
-def mask_hits(means: np.ndarray, keyframes: list, viewmats, Ks, visible: Callable[[int], np.ndarray]) -> np.ndarray:
-    """[N] int: keyframes in which the Gaussian is visible (visible(i) -> bool [N]) and its centre
-    projects onto a mask cell of keyframes[i]."""
-    means = np.asarray(means, dtype=np.float64)
-    vm = np.asarray(viewmats.detach().cpu().numpy() if isinstance(viewmats, torch.Tensor) else viewmats, dtype=np.float64)
-    ks = np.asarray(Ks.detach().cpu().numpy() if isinstance(Ks, torch.Tensor) else Ks, dtype=np.float64)
-    hits = np.zeros(len(means), np.int32)
-    for i, kf in enumerate(keyframes):
-        lh, lw = kf.labels.shape
-        sy, sx = kf.label_scale
-        u, v, z = project(means, vm[i], ks[i])
-        cu = np.floor(u / sx).astype(np.int64)
-        cv = np.floor(v / sy).astype(np.int64)
-        inside = (z > 0) & (cu >= 0) & (cu < lw) & (cv >= 0) & (cv < lh)
-        on = np.zeros(len(means), bool)
-        on[inside] = kf.labels[cv[inside], cu[inside]] > 0
-        hits += (on & np.asarray(visible(i), bool)).astype(np.int32)
-    return hits
-
-
-def candidate_mask(opacities: np.ndarray, hits: np.ndarray, min_opacity: float = 0.1, min_hits: int = 3) -> np.ndarray:
-    return (np.asarray(opacities) >= min_opacity) & (np.asarray(hits) >= min_hits)
 
 
 # ---- clustering --------------------------------------------------------------------------------
@@ -171,35 +134,6 @@ def split_disconnected(means: np.ndarray, labels: np.ndarray, voxel_m: float = S
     return out
 
 
-def fill_by_proximity(
-    means: np.ndarray, opacities: np.ndarray, labels: np.ndarray, radius_m: float = 0.02, min_opacity: float = 0.1,
-    allowed: np.ndarray | None = None,
-) -> np.ndarray:
-    """One pass of region growing: an unlabelled Gaussian with opacity >= min_opacity (and `allowed`,
-    when given: typically "not on a structure plane") takes the label of the nearest labelled Gaussian
-    within radius_m. Fills the semi-transparent shell around a clustered object (the candidate filter
-    only admits well-hit Gaussians) so the highlight is not thin."""
-    from scipy.spatial import cKDTree
-
-    labels = np.asarray(labels, np.int64).copy()
-    src = np.nonzero(labels > 0)[0]
-    if len(src) == 0:
-        return labels
-    fillable = (labels == 0) & (np.asarray(opacities) >= min_opacity)
-    if allowed is not None:
-        fillable &= np.asarray(allowed, bool)
-    cand = np.nonzero(fillable)[0]
-    if len(cand) == 0:
-        return labels
-    d, j = cKDTree(np.asarray(means, np.float32)[src]).query(np.asarray(means, np.float32)[cand], k=1, distance_upper_bound=radius_m)
-    ok = np.isfinite(d)
-    labels[cand[ok]] = labels[src[j[ok]]]
-    return labels
-
-
-# ---- instances ---------------------------------------------------------------------------------
-
-
 def _horizontal_extent(xz: np.ndarray) -> tuple[float, float]:
     """(l, w) of the minimum-area bounding rectangle in the horizontal plane (2-98 percentile sides)."""
     best = None
@@ -214,19 +148,6 @@ def _horizontal_extent(xz: np.ndarray) -> tuple[float, float]:
             best = (la * lb, la, lb)
     _, la, lb = best
     return (float(max(la, lb)), float(min(la, lb)))
-
-
-def off_structure(means: np.ndarray, room, band_m: float = 0.05) -> np.ndarray:
-    """bool [N]: Gaussians farther than band_m from every structure plane (floor, ceiling, walls)."""
-    p = np.asarray(means, np.float64)
-    on = np.zeros(len(p), bool)
-    if room.floor_y is not None:
-        on |= np.abs(p[:, 1] - room.floor_at(p)) < band_m
-    if room.ceiling_y is not None:
-        on |= np.abs(p[:, 1] - room.ceiling_at(p)) < band_m
-    for w in room.walls:
-        on |= np.abs(room.wall_distance(p, w)) < band_m
-    return ~on
 
 
 def instances_from_labels(means: np.ndarray, labels: np.ndarray) -> list[Instance]:
@@ -246,67 +167,57 @@ def instances_from_labels(means: np.ndarray, labels: np.ndarray) -> list[Instanc
     return out
 
 
-# ---- renders (GPU) -----------------------------------------------------------------------------
+# ---- masks by projection, Gaussian ids by proximity -------------------------------------------
 
 
-DEPTH_MARGIN_M = 0.1
-DEPTH_MARGIN_REL = 0.05
-
-
-@torch.no_grad()
-def visible_gaussians(splats, viewmat: torch.Tensor, K: torch.Tensor, w: int, h: int) -> np.ndarray:
-    """bool [N]: Gaussians inside the frustum whose centre is not behind the rendered surface at its
-    pixel (expected depth from a full-scene render, margin DEPTH_MARGIN_M + DEPTH_MARGIN_REL x depth)."""
-    from gsplat import rasterization
-
-    N = len(splats.means)
-    out, alpha, info = rasterization(
-        means=splats.means, quats=splats.quats, scales=torch.exp(splats.scales), opacities=torch.sigmoid(splats.opacities),
-        colors=torch.zeros(N, 3, device=splats.means.device), viewmats=viewmat, Ks=K, width=w, height=h,
-        sh_degree=None, packed=True, render_mode="RGB+ED",
-    )
-    depth = out[0, ..., 3]
-    radii = info["radii"]
-    if radii.dim() >= 2 and radii.shape[-1] == 2:
-        radii = radii.amax(dim=-1)
-    ids = info.get("gaussian_ids")
-    in_frustum = torch.zeros(N, dtype=torch.bool, device=splats.means.device)
-    if ids is not None:
-        in_frustum[ids[radii > 0]] = True
-    else:
-        in_frustum = (radii > 0).any(dim=0)
-    cam = splats.means @ viewmat[0, :3, :3].T + viewmat[0, :3, 3]
+def project(points: np.ndarray, viewmat: np.ndarray, K: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pixel u, v and camera depth z of world points (OpenCV camera, z forward)."""
+    cam = points @ viewmat[:3, :3].T + viewmat[:3, 3]
     z = cam[:, 2]
-    safe = torch.where(z.abs() > 1e-6, z, torch.full_like(z, 1e-6))
-    u = (K[0, 0, 0] * cam[:, 0] / safe + K[0, 0, 2]).long()
-    v = (K[0, 1, 1] * cam[:, 1] / safe + K[0, 1, 2]).long()
-    inside = (z > 0) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
-    surf = torch.zeros(N, device=z.device)
-    surf[inside] = depth[v[inside], u[inside]]
-    covered = torch.zeros(N, dtype=torch.bool, device=z.device)
-    covered[inside] = alpha[0, ..., 0][v[inside], u[inside]] > MASK_ALPHA
-    not_behind = ~covered | (z <= surf + DEPTH_MARGIN_M + DEPTH_MARGIN_REL * surf)
-    return (in_frustum & inside & not_behind).cpu().numpy()
+    safe = np.where(np.abs(z) > 1e-6, z, 1e-6)
+    u = K[0, 0] * cam[:, 0] / safe + K[0, 2]
+    v = K[1, 1] * cam[:, 1] / safe + K[1, 2]
+    return u, v, z
 
 
-@torch.no_grad()
-def render_instance_masks(splats, instances: list[Instance], keyframes: list, viewmats: torch.Tensor, Ks: torch.Tensor, render=None) -> None:
-    """Fills inst.frame_masks[i] = alpha(> MASK_ALPHA) of the instance's Gaussians alone, at the label
-    resolution of keyframes[i]. `render(splats_subset, viewmat, K, w, h) -> alpha [h, w]` is injectable."""
-    from recon3d.objects.embed import render_features
+def instance_masks_by_projection(instances: list[Instance], xyz: np.ndarray, keyframes: list, viewmats, Ks) -> None:
+    """Fills inst.frame_masks[i] with the projection of the instance's surface points into keyframe i's
+    label grid: the cells hit, with one-cell gaps closed (a 3 x 3 closing fills holes between 2 cm
+    voxels without growing the silhouette, which matters for the IoU vote on small objects). Frames
+    where fewer than 4 points land are skipped."""
+    from scipy.ndimage import binary_closing
 
-    device = splats.means.device
+    vm = np.asarray(viewmats.detach().cpu().numpy() if isinstance(viewmats, torch.Tensor) else viewmats, dtype=np.float64)
+    ks = np.asarray(Ks.detach().cpu().numpy() if isinstance(Ks, torch.Tensor) else Ks, dtype=np.float64)
+    xyz = np.asarray(xyz, np.float64)
+    struct = np.ones((3, 3), bool)
     for inst in instances:
-        sel = torch.from_numpy(inst.gaussian_idx).to(device)
-        sub = type(splats)(
-            means=splats.means[sel], scales=splats.scales[sel], quats=splats.quats[sel], opacities=splats.opacities[sel],
-            sh0=splats.sh0[sel], shN=splats.shN[sel],
-        )
+        pts = xyz[inst.gaussian_idx]
+        inst.frame_masks = {}
         for i, kf in enumerate(keyframes):
             lh, lw = kf.labels.shape
-            K_small = scaled_K(Ks[i : i + 1].to(device), lw / kf.size[1], lh / kf.size[0])
-            if render is not None:
-                alpha = render(sub, viewmats[i : i + 1].to(device), K_small, lw, lh)
-            else:
-                _, alpha = render_features(sub, torch.zeros(len(sel), 1, device=device), viewmats[i : i + 1].to(device), K_small, lw, lh)
-            inst.frame_masks[i] = (alpha > MASK_ALPHA).cpu().numpy()
+            sy, sx = kf.label_scale
+            u, v, z = project(pts, vm[i], ks[i])
+            cu = np.floor(u / sx).astype(np.int64)
+            cv = np.floor(v / sy).astype(np.int64)
+            ok = (z > 0) & (cu >= 0) & (cu < lw) & (cv >= 0) & (cv < lh)
+            if ok.sum() < 4:
+                continue
+            m = np.zeros((lh, lw), bool)
+            m[cv[ok], cu[ok]] = True
+            inst.frame_masks[i] = binary_closing(m, structure=struct) | m
+
+
+def assign_gaussians(means: np.ndarray, xyz: np.ndarray, point_ids: np.ndarray, radius_m: float = 0.03) -> np.ndarray:
+    """uint16 [N] object id per Gaussian: the id of the nearest labelled surface point within radius_m,
+    0 otherwise. Display and export only; no decision depends on it."""
+    from scipy.spatial import cKDTree
+
+    out = np.zeros(len(means), np.uint16)
+    src = np.nonzero(point_ids > 0)[0]
+    if len(src) == 0:
+        return out
+    d, j = cKDTree(np.asarray(xyz, np.float32)[src]).query(np.asarray(means, np.float32), k=1, distance_upper_bound=radius_m)
+    ok = np.isfinite(d)
+    out[ok] = point_ids[src[j[ok]]].astype(np.uint16)
+    return out

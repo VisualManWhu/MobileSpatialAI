@@ -6,10 +6,10 @@ import torch
 
 from recon3d.objects import cluster
 from recon3d.objects.cluster import (
-    candidate_mask,
+    assign_gaussians,
     cluster_embeddings,
+    instance_masks_by_projection,
     instances_from_labels,
-    mask_hits,
     split_disconnected,
 )
 from recon3d.objects.masks import KeyframeMasks
@@ -71,28 +71,6 @@ def test_split_disconnected_separates_two_blobs_and_keeps_one():
     assert (out2[:400] == 1).all() and (out2[400:] == 0).all()
 
 
-def test_mask_hits_counts_visible_on_mask_frames_only():
-    # two Gaussians, two keyframes; identity pose, K puts (0,0,2) at the image centre
-    means = np.array([[0.0, 0.0, 2.0], [10.0, 0.0, 2.0]], np.float32)
-    W, H = 160, 120
-    K = torch.tensor([[100.0, 0, W / 2], [0, 100.0, H / 2], [0, 0, 1]])
-    viewmats = torch.eye(4).expand(2, 4, 4).clone()
-    Ks = K.expand(2, 3, 3).clone()
-    lab = np.zeros((H // 4, W // 4), np.uint8)
-    lab[H // 8 - 2 : H // 8 + 2, W // 8 - 2 : W // 8 + 2] = 1  # mask around the image centre
-    kfs = [KeyframeMasks(0, (H, W), lab, []), KeyframeMasks(1, (H, W), lab, [])]
-    hits = mask_hits(means, kfs, viewmats, Ks, visible=lambda i: np.array([True, True]))
-    assert hits.tolist() == [2, 0]  # the second Gaussian projects off-image
-    hits2 = mask_hits(means, kfs, viewmats, Ks, visible=lambda i: np.array([i == 0, True]))
-    assert hits2.tolist() == [1, 0]
-
-
-def test_candidate_mask_uses_opacity_and_hits():
-    opac = np.array([0.9, 0.9, 0.05, 0.9])
-    hits = np.array([3, 2, 5, 0])
-    assert candidate_mask(opac, hits, min_opacity=0.1, min_hits=3).tolist() == [True, False, False, False]
-
-
 def test_instances_from_labels_geometry_in_gravity_frame():
     rng = np.random.default_rng(3)
     # a 1.0 x 0.5 x 0.8 m box rotated 45 degrees about Y, centred at (2, 0.4, -1)
@@ -108,65 +86,6 @@ def test_instances_from_labels_geometry_in_gravity_frame():
     assert l == pytest.approx(1.0, abs=0.08) and w == pytest.approx(0.5, abs=0.08) and h == pytest.approx(0.8, abs=0.08)
     assert np.allclose(inst[0].center, [2.0, 0.4, -1.0], atol=0.05)
     assert inst[0].bbox_min[1] == pytest.approx(0.0, abs=0.05) and inst[0].bbox_max[1] == pytest.approx(0.8, abs=0.05)
-
-
-# --- GPU ---------------------------------------------------------------------------------------
-
-
-@pytest.mark.gpu
-def test_visible_gaussians_marks_an_occluded_blob_invisible():
-    from tests.test_objects_embed import _two_blob_scene
-
-    device = "cuda"
-    splats, viewmats, Ks, W, H, blob = _two_blob_scene(device, n=300)
-    # a camera on the +x axis sees blob 1 (x = +0.25) in front of blob 0 (x = -0.25)
-    eye = torch.tensor([3.0, 0.0, 0.0])
-    from tests.fixtures.synthetic import look_at_c2w
-
-    c2w = look_at_c2w(eye, torch.zeros(3), torch.tensor([0.0, 1.0, 0.0])).to(device)
-    vis = cluster.visible_gaussians(splats, torch.linalg.inv(c2w)[None], Ks[:1], W, H)
-    assert vis.shape == (len(splats.means),) and vis.dtype == bool
-    front = vis[blob.numpy() == 1].mean()
-    back = vis[blob.numpy() == 0].mean()
-    assert front > 0.5 and back < 0.3  # the back blob is hidden behind the front one
-
-
-@pytest.mark.gpu
-def test_render_instance_masks_fills_frame_masks():
-    from tests.test_objects_embed import _two_blob_scene
-
-    device = "cuda"
-    splats, viewmats, Ks, W, H, blob = _two_blob_scene(device, n=300)
-    labels = (blob.numpy() + 1).astype(np.int64)
-    inst = instances_from_labels(splats.means.cpu().numpy(), labels)
-    kfs = [KeyframeMasks(i, (H, W), np.zeros((H // 4, W // 4), np.uint8), []) for i in range(len(viewmats))]
-    cluster.render_instance_masks(splats, inst, kfs, viewmats, Ks)
-    for it in inst:
-        assert set(it.frame_masks) == set(range(len(viewmats)))
-        m = it.frame_masks[0]
-        assert m.shape == (H // 4, W // 4) and m.dtype == bool and m.sum() > 0
-    assert not (inst[0].frame_masks[0] & inst[1].frame_masks[0]).mean() > 0.5
-
-
-def test_fill_by_proximity_adds_nearby_faint_gaussians_but_not_the_floor():
-    from recon3d.objects.cluster import fill_by_proximity
-
-    rng = np.random.default_rng(5)
-    core = rng.uniform([0, 0.05, 0], [0.5, 0.9, 0.5], (500, 3))  # a chair's clustered Gaussians
-    faint = core[:100] + rng.normal(0, 0.005, (100, 3))  # semi-transparent neighbours of the same chair
-    floor = rng.uniform([-1, -0.01, -1], [1.5, 0.01, 1.5], (400, 3))  # floor plane under it
-    far = rng.uniform([2, 0, 2], [3, 1, 3], (100, 3))
-    means = np.concatenate([core, faint, floor, far]).astype(np.float32)
-    opac = np.r_[np.full(500, 0.9), np.full(100, 0.15), np.full(400, 0.9), np.full(100, 0.9)].astype(np.float32)
-    labels = np.r_[np.ones(500, np.int64), np.zeros(600, np.int64)]
-    allowed = np.abs(means[:, 1]) > 0.02  # not on the floor plane (pipeline: cluster.off_structure)
-    out = fill_by_proximity(means, opac, labels, radius_m=0.02, min_opacity=0.1, allowed=allowed)
-    assert (out[:500] == 1).all()
-    assert (out[500:600] == 1).mean() > 0.9  # faint neighbours join
-    assert (out[600:1000] == 0).all()  # the floor plane is never filled
-    assert (out[1000:] == 0).all()
-    too_faint = fill_by_proximity(means, np.where(opac < 0.5, 0.05, opac), labels, radius_m=0.02, min_opacity=0.1)
-    assert (too_faint[500:600] == 0).all()
 
 
 def test_cluster_thresholds_scale_with_the_subsample():
@@ -190,3 +109,28 @@ def test_positions_separate_identical_embeddings_far_apart():
     assert len(set(one[one > 0])) == 1
     two = cluster_embeddings(feat, cand, positions=pos, min_cluster_size=100, min_samples=10)
     assert len(set(two[two > 0])) == 2 and two[0] != two[400]
+
+
+def test_instance_masks_by_projection_and_gaussian_assignment():
+    # surface points of a 0.5 m cube 2 m in front of an identity camera; label grid 40 x 30 at scale 4
+    rng = np.random.default_rng(12)
+    cube = rng.uniform([-0.25, -0.25, 1.75], [0.25, 0.25, 2.25], (20000, 3))  # dense enough for a 3 cm radius
+    far = rng.uniform([6, 2, 5], [7, 3, 6], (500, 3))  # u = 100 * 6.5 / 5.5 + 80 > 160: outside the image
+    xyz = np.concatenate([cube, far]).astype(np.float32)
+    labels = np.r_[np.ones(20000, np.int64), np.full(500, 2, np.int64)]
+    inst = instances_from_labels(xyz, labels)
+    W, H = 160, 120
+    K = torch.tensor([[100.0, 0, W / 2], [0, 100.0, H / 2], [0, 0, 1]]).expand(1, 3, 3).clone()
+    vm = torch.eye(4).expand(1, 4, 4).clone()
+    kfs = [KeyframeMasks(0, (H, W), np.zeros((H // 4, W // 4), np.uint8), [])]
+    instance_masks_by_projection(inst, xyz, kfs, vm, K)
+    m = inst[0].frame_masks[0]
+    assert m.shape == (30, 40) and m.sum() > 20
+    ys, xs = np.nonzero(m)
+    assert 10 <= xs.min() and xs.max() <= 30 and 8 <= ys.min() and ys.max() <= 22  # a square around the image centre
+    assert 0 not in inst[1].frame_masks  # the far cluster projects outside the image
+    # Gaussians within 3 cm of a labelled surface point take its id; others stay 0
+    means = np.array([[0.0, 0.0, 2.0], [0.0, 0.0, 2.26], [0.0, 0.0, 2.4], xyz[20000] + np.float32(0.01)], np.float32)  # last: 1.7 cm from a far point
+    ids = assign_gaussians(means, xyz, labels, radius_m=0.03)
+    assert ids.tolist()[0] == 1 and ids.tolist()[1] == 1 and ids.tolist()[2] == 0 and ids.tolist()[3] == 2
+    assert ids.dtype == np.uint16

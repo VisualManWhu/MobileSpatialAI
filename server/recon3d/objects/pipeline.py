@@ -20,6 +20,7 @@ from recon3d.objects import assign as assign_mod
 from recon3d.objects import cluster as cluster_mod
 from recon3d.objects import embed as embed_mod
 from recon3d.objects import label as label_mod
+from recon3d.objects import surface as surface_mod
 from recon3d.objects import vocab
 from recon3d.objects.masks import KeyframeMasks, run_masks, select_keyframes
 from recon3d.objects.relations import compute_relations
@@ -42,8 +43,7 @@ DUMP_ENV = "RECON3D_DUMP_OBJECTS"
 # Injection points for tests (the real ones need the GPU and the sidecar).
 vision_factory = None  # (profile) -> object with load / masks / ask / close like VisionClient
 embed_fn = None  # same signature as embed.train_embedding
-visible_fn = None  # same signature as cluster.visible_gaussians
-instance_mask_render = None  # passed to cluster.render_instance_masks(render=...)
+surface_fn = None  # (splats, feat, keyframes, viewmats, Ks, c2w_kf) -> surface.SurfacePoints
 
 
 def _device() -> str:
@@ -54,6 +54,20 @@ def _vision(profile: Profile):
     if vision_factory is not None:
         return vision_factory(profile)
     return VisionClient()
+
+
+def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmats: torch.Tensor, Ks: torch.Tensor, c2w_kf: np.ndarray) -> surface_mod.SurfacePoints:
+    """Render every keyframe at label resolution (feature, depth, depth std, alpha) and fuse the
+    reliable, multi-view-consistent pixels into the surface point cloud."""
+    if surface_fn is not None:
+        return surface_fn(splats, feat, keyframes, viewmats, Ks, c2w_kf)
+    views = []
+    for i, kf in enumerate(keyframes):
+        lh, lw = kf.labels.shape
+        K_small = embed_mod.scaled_K(Ks[i : i + 1], lw / kf.size[1], lh / kf.size[0])
+        f, depth, std, alpha = surface_mod.render_surface_view(splats, feat, viewmats[i : i + 1], K_small, lw, lh)
+        views.append(surface_mod.SurfaceView(kf.frame_idx, f, depth, std, alpha, K_small[0].cpu().numpy().astype(np.float64), c2w_kf[i]))
+    return surface_mod.build_surface(views, keyframes)
 
 
 def _wall_bbox(wall: Wall, pad: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
@@ -129,34 +143,25 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         peak = torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0.0
         log(f"embed: {profile.objects_embed_steps} steps, peak {peak:.2f} GB, {time.monotonic() - t0:.1f}s")
 
-        # --- clustering (0.70 -> 0.90) ---
+        # --- surface and clustering (0.70 -> 0.90) ---
         t0 = time.monotonic()
         on_progress(0.70, STAGE_CLUSTER)
-        visible = visible_fn or cluster_mod.visible_gaussians
-        vis_cache: dict[int, np.ndarray] = {}
-
-        def visible_in(i: int) -> np.ndarray:
-            if i not in vis_cache:
-                lh, lw = keyframes[i].labels.shape
-                K_small = embed_mod.scaled_K(Ks_t[i : i + 1], lw / keyframes[i].size[1], lh / keyframes[i].size[0])
-                vis_cache[i] = visible(splats, viewmats[i : i + 1], K_small, lw, lh)
-            return vis_cache[i]
-
-        hits = cluster_mod.mask_hits(means, keyframes, viewmats, Ks_t, visible_in)
-        cand = cluster_mod.candidate_mask(opac, hits)
-        on_progress(0.78, STAGE_CLUSTER)
-        labels = cluster_mod.cluster_embeddings(feat_np, cand, positions=means, min_cluster_size=CLUSTER_MIN_SIZE, max_fit=CLUSTER_MAX_FIT)
+        surf = _surface(splats, feat, keyframes, viewmats, Ks_t, c2w[kf_idx])
+        on_progress(0.80, STAGE_CLUSTER)
+        xyz = surf.xyz.astype(np.float64)
+        labels = cluster_mod.cluster_embeddings(
+            surf.feat, np.ones(len(xyz), bool), positions=xyz, min_cluster_size=CLUSTER_MIN_SIZE, max_fit=CLUSTER_MAX_FIT,
+        )
         n_raw = int(labels.max())
-        labels = cluster_mod.split_disconnected(means, labels, min_part=CLUSTER_MIN_SIZE)
-        n_split = int(labels.max())
-        labels = cluster_mod.fill_by_proximity(means, opac, labels, allowed=cluster_mod.off_structure(means, room))
-        instances = cluster_mod.instances_from_labels(means, labels)
-        on_progress(0.84, STAGE_CLUSTER)
-        cluster_mod.render_instance_masks(splats, instances, keyframes, viewmats, Ks_t, render=instance_mask_render)
+        labels = cluster_mod.split_disconnected(xyz, labels, min_part=CLUSTER_MIN_SIZE)
+        instances = cluster_mod.instances_from_labels(xyz, labels)
+        cluster_mod.instance_masks_by_projection(instances, xyz, keyframes, viewmats, Ks_t)
         on_progress(0.90, STAGE_CLUSTER)
-        log(f"cluster: {int(cand.sum())} candidates of {len(means)}, {n_raw} clusters, {n_split} after split, {int((labels > 0).sum())} gaussians after fill-in, {time.monotonic() - t0:.1f}s")
+        log(f"cluster: {len(xyz)} surface points, {n_raw} clusters, {len(instances)} after split, {time.monotonic() - t0:.1f}s")
         if os.environ.get(DUMP_ENV) == "1":
             np.save(job_dir / "feat.npy", feat_np)
+            np.save(job_dir / "surface_xyz.npy", surf.xyz)
+            np.save(job_dir / "surface_feat.npy", surf.feat)
             np.save(job_dir / "clusters.npy", labels)
 
         # --- labels (0.90 -> 0.97) ---
@@ -168,7 +173,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             img.save(ask_img, quality=90)
             return client.ask(ask_img, prompt)
 
-        kept, asks = label_mod.label_instances(instances, keyframes, room, means, kf_frames, viewmats, ask, log_fn=log, enforce_walls=walls_ok)
+        kept, asks = label_mod.label_instances(instances, keyframes, room, xyz, kf_frames, viewmats, ask, log_fn=log, enforce_walls=walls_ok)
         client.close()
         client = None
         kept.sort(key=lambda lb: (LEVEL_ORDER[lb.entry.level], -label_mod.volume(lb.inst)))
@@ -178,9 +183,10 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
 
         # --- assignment and table (0.97 -> 1.0) ---
         t0 = time.monotonic()
-        ids = np.zeros(len(means), dtype=np.uint16)
+        point_ids = np.zeros(len(xyz), dtype=np.int64)
         for k, lb in enumerate(kept, start=1):
-            ids[lb.inst.gaussian_idx] = k
+            point_ids[lb.inst.gaussian_idx] = k
+        ids = cluster_mod.assign_gaussians(means, xyz, point_ids)
         openings = [(k, lb.inst) for k, lb in enumerate(kept, start=1) if lb.entry.en in ("door", "window")]
         ids, structure_ids = assign_mod.assign_structure(means, room, ids, first_id=len(kept) + 1, openings=openings)
         structure_kinds: list[tuple[str, Wall | None]] = []

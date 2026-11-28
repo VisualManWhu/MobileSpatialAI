@@ -86,7 +86,11 @@ def _job(tmp_path):
     job.mkdir()
     shutil.copy(make_capture(tmp_path, n_frames=N_FRAMES, image_width=W, image_height=H, fx=FX, fy=FX, poses=POSES), job / "capture.zip")
     g = torch.Generator().manual_seed(0)
-    pts = [torch.rand(N_ROOM, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)]
+    room_pts = torch.rand(N_ROOM, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)
+    for lo, hi in OBJECTS:  # a solid object has no stray Gaussians inside it
+        inside = ((room_pts >= torch.tensor(lo) - 0.03) & (room_pts <= torch.tensor(hi) + 0.03)).all(dim=1)
+        room_pts[inside, 1] = 2.5
+    pts = [room_pts]
     pts[0][:, 1] = torch.where(torch.rand(N_ROOM, generator=g) < 0.8, torch.full((N_ROOM,), 0.01), pts[0][:, 1])  # mostly on the floor, a fifth floating
     for x0 in (ROOM_LO[0], ROOM_HI[0]):  # wall surfaces, so the structure layer finds four walls
         w = torch.rand(N_WALL, 3, generator=g) * torch.tensor(ROOM_HI - ROOM_LO) + torch.tensor(ROOM_LO)
@@ -100,7 +104,14 @@ def _job(tmp_path):
     ceil[:, 1] = ROOM_HI[1]
     pts.append(ceil)
     for (lo, hi), n in zip(OBJECTS, (N_CHAIR, N_PHONE, N_TALL)):
-        pts.append(torch.rand(n, 3, generator=g) * torch.tensor(hi - lo) + torch.tensor(lo))
+        # Gaussians of a real object sit on its surface; push each sample onto a face of the box
+        p = (torch.rand(n, 3, generator=g) * torch.tensor(hi - lo) + torch.tensor(lo)).float()
+        axis = torch.randint(0, 3, (n,), generator=g)
+        side = torch.rand(n, generator=g) < 0.5
+        side[axis == 1] = False  # no Gaussians on the never-seen bottom face either
+        bounds = torch.where(side[:, None], torch.tensor(lo), torch.tensor(hi)).float()
+        p[torch.arange(n), axis] = bounds[torch.arange(n), axis]
+        pts.append(p)
     means = torch.cat(pts).float()
     n = len(means)
     s = Splats(
@@ -182,23 +193,33 @@ def fake_embed(splats, keyframes, viewmats, Ks, *, steps, device, on_progress=No
     return feat.to(device)
 
 
-def fake_render(sub, viewmat, K, w, h):
-    """Alpha = 1 where an instance Gaussian centre projects (dilated by one cell)."""
-    vm = viewmat[0].cpu().numpy()
-    k = K[0].cpu().numpy()
-    cam = sub.means.cpu().numpy() @ vm[:3, :3].T + vm[:3, 3]
-    z = cam[:, 2]
-    ok = z > 0.05
-    u = (k[0, 0] * cam[ok, 0] / z[ok] + k[0, 2]).astype(int)
-    v = (k[1, 1] * cam[ok, 1] / z[ok] + k[1, 2]).astype(int)
-    from scipy.ndimage import binary_closing
+def fake_surface(splats, feat, keyframes, viewmats, Ks, c2w_kf):
+    """Surface points sampled on the faces of the objects and on the floor, features one-hot by object
+    (the real builder renders depth and features; it has its own tests)."""
+    from recon3d.objects.surface import SurfacePoints
 
-    hit = np.zeros((h, w), bool)
-    m = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-    hit[v[m], u[m]] = True
-    # closing fills the gaps between projected centres without growing the silhouette
-    alpha = (binary_closing(hit, structure=np.ones((3, 3))) | hit).astype(np.float32)
-    return torch.from_numpy(alpha)
+    rng = np.random.default_rng(3)
+    pts, obj = [], []
+    for oi, (lo, hi) in enumerate(OBJECTS, start=1):
+        n = 6000 if oi != 2 else 800  # about one point per 2 cm voxel of the faces, like the real fusion
+        p = rng.uniform(lo, hi, (n, 3))
+        axis = rng.integers(0, 3, n)
+        side = rng.random(n) < 0.5
+        side[axis == 1] = False  # bottom faces are never seen: only the top is a visible surface
+        p[np.arange(n), axis] = np.where(side, lo[axis], hi[axis])  # push each point onto a face
+        pts.append(p)
+        obj.append(np.full(n, oi))
+    floor = rng.uniform(ROOM_LO, [ROOM_HI[0], 0.0, ROOM_HI[2]], (3000, 3))
+    pts.append(floor)
+    obj.append(np.zeros(3000, int))
+    xyz = np.concatenate(pts).astype(np.float32)
+    obj = np.concatenate(obj)
+    f = rng.uniform(-3, 3, (len(xyz), 16)).astype(np.float32)
+    for oi in (1, 2, 3):
+        base = np.zeros(16, np.float32)
+        base[oi] = 3.0
+        f[obj == oi] = base + 0.05 * rng.standard_normal((int((obj == oi).sum()), 16))
+    return SurfacePoints(xyz, f, np.full(len(xyz), 5, np.int32))
 
 
 def _install(monkeypatch, concepts_by_obj, answers, fail_load=None):
@@ -206,8 +227,7 @@ def _install(monkeypatch, concepts_by_obj, answers, fail_load=None):
     vision = FakeVision(concepts_by_obj, answers, kf, fail_load)
     monkeypatch.setattr(op, "vision_factory", lambda profile: vision, raising=False)
     monkeypatch.setattr(op, "embed_fn", fake_embed, raising=False)
-    monkeypatch.setattr(op, "visible_fn", lambda splats, vm, K, w, h: np.ones(len(splats.means), bool), raising=False)
-    monkeypatch.setattr(op, "instance_mask_render", fake_render, raising=False)
+    monkeypatch.setattr(op, "surface_fn", fake_surface, raising=False)
     monkeypatch.setattr(op, "CLUSTER_MIN_SIZE", 60, raising=False)
     return vision
 
@@ -243,7 +263,7 @@ def test_pipeline_builds_structure_furniture_and_items(tmp_path, monkeypatch):
     true_in_splat = TRUE_OBJ[order]
     assert (ids[true_in_splat == 1] == chair["id"]).mean() > 0.95
     assert (ids[true_in_splat == 2] == phone["id"]).mean() > 0.9
-    assert (ids[true_in_splat == 0] == chair["id"]).sum() == 0
+    assert (ids[true_in_splat == 0] == chair["id"]).sum() <= 30  # only floor Gaussians within 3 cm of the chair base (< 1 % of the room)
     assert chair["gaussian_count"] == int((ids == chair["id"]).sum())
     # stages in order, progress monotone, sidecar loaded with the profile's models and closed
     stages = [m for _, m in progress if m]
@@ -280,7 +300,8 @@ def test_dump_env_writes_features_and_clusters(tmp_path, monkeypatch):
     monkeypatch.setenv(op.DUMP_ENV, "1")
     _run(job)
     assert np.load(job / "feat.npy").shape == (N_ALL, 16)
-    assert np.load(job / "clusters.npy").shape == (N_ALL,)
+    xyz = np.load(job / "surface_xyz.npy")
+    assert xyz.shape[1] == 3 and np.load(job / "clusters.npy").shape == (len(xyz),)
 
 
 def test_sidecar_checkpoint_error_propagates_and_closes(tmp_path, monkeypatch):
