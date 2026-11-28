@@ -212,3 +212,15 @@ def test_outside_walls_rule_is_skipped_when_walls_are_not_trusted():
     labeled = [Labeled(outside, entry("chair"), "floor", 1.0, Vote())]
     assert harmony_filter(labeled, means, _room()) == []
     assert len(harmony_filter(labeled, means, _room(), enforce_walls=False)) == 1
+
+
+def test_backpack_resting_on_a_sofa_cushion_is_not_part_of_the_sofa():
+    rng = np.random.default_rng(7)
+    sofa, ps = _inst(1, [0.0, 0.0, 0.0], [2.3, 0.75, 0.8], n=6000)
+    seat_top = 0.45
+    ps[:, 1] = np.where(rng.random(len(ps)) < 0.4, seat_top + rng.normal(0, 0.004, len(ps)), ps[:, 1])  # a dense seat surface
+    pack, pp = _inst(2, [0.8, seat_top, 0.2], [1.15, seat_top + 0.36, 0.55], n=800, seed=8)  # 35 cm backpack standing on the seat
+    pp[:, 1] = np.maximum(pp[:, 1], seat_top + 0.002)
+    means = _scene([(sofa, ps), (pack, pp)])
+    labeled = [Labeled(sofa, entry("sofa"), "floor", 1.0, Vote()), Labeled(pack, entry("backpack"), "on:1", 1.0, Vote())]
+    assert [k.inst.cid for k in harmony_filter(labeled, means, _room())] == [1, 2]

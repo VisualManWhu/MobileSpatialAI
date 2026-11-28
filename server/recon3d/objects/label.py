@@ -37,8 +37,10 @@ WALL_BAND_M = 0.15
 WALL_FRACTION = 0.6
 # harmony rules (v2 §4.3)
 FURNITURE_IOU = 0.3
-ITEM_SHARED_FRACTION = 0.5
-SHARED_RADIUS_M = 0.03
+# an item is a piece of a furniture surface when most of its Gaussians sit *in* that surface (1 cm);
+# a backpack on a sofa cushion only touches it along a thin contact layer (lab run 11-28)
+ITEM_SHARED_FRACTION = 0.6
+SHARED_RADIUS_M = 0.01
 OUTSIDE_MARGIN_M = 0.3
 WALL_SLAB_FRACTION = 0.8
 WALL_SLAB_MIN_H = 1.5
