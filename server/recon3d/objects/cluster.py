@@ -155,6 +155,32 @@ def split_disconnected(means: np.ndarray, labels: np.ndarray, voxel_m: float = S
     return out
 
 
+def fill_by_proximity(
+    means: np.ndarray, opacities: np.ndarray, labels: np.ndarray, radius_m: float = 0.02, min_opacity: float = 0.1,
+    allowed: np.ndarray | None = None,
+) -> np.ndarray:
+    """One pass of region growing: an unlabelled Gaussian with opacity >= min_opacity (and `allowed`,
+    when given: typically "not on a structure plane") takes the label of the nearest labelled Gaussian
+    within radius_m. Fills the semi-transparent shell around a clustered object (the candidate filter
+    only admits well-hit Gaussians) so the highlight is not thin."""
+    from scipy.spatial import cKDTree
+
+    labels = np.asarray(labels, np.int64).copy()
+    src = np.nonzero(labels > 0)[0]
+    if len(src) == 0:
+        return labels
+    fillable = (labels == 0) & (np.asarray(opacities) >= min_opacity)
+    if allowed is not None:
+        fillable &= np.asarray(allowed, bool)
+    cand = np.nonzero(fillable)[0]
+    if len(cand) == 0:
+        return labels
+    d, j = cKDTree(np.asarray(means, np.float32)[src]).query(np.asarray(means, np.float32)[cand], k=1, distance_upper_bound=radius_m)
+    ok = np.isfinite(d)
+    labels[cand[ok]] = labels[src[j[ok]]]
+    return labels
+
+
 # ---- instances ---------------------------------------------------------------------------------
 
 
@@ -172,6 +198,19 @@ def _horizontal_extent(xz: np.ndarray) -> tuple[float, float]:
             best = (la * lb, la, lb)
     _, la, lb = best
     return (float(max(la, lb)), float(min(la, lb)))
+
+
+def off_structure(means: np.ndarray, room, band_m: float = 0.05) -> np.ndarray:
+    """bool [N]: Gaussians farther than band_m from every structure plane (floor, ceiling, walls)."""
+    p = np.asarray(means, np.float64)
+    on = np.zeros(len(p), bool)
+    if room.floor_y is not None:
+        on |= np.abs(p[:, 1] - room.floor_at(p)) < band_m
+    if room.ceiling_y is not None:
+        on |= np.abs(p[:, 1] - room.ceiling_at(p)) < band_m
+    for w in room.walls:
+        on |= np.abs(room.wall_distance(p, w)) < band_m
+    return ~on
 
 
 def instances_from_labels(means: np.ndarray, labels: np.ndarray) -> list[Instance]:

@@ -146,3 +146,24 @@ def test_render_instance_masks_fills_frame_masks():
         m = it.frame_masks[0]
         assert m.shape == (H // 4, W // 4) and m.dtype == bool and m.sum() > 0
     assert not (inst[0].frame_masks[0] & inst[1].frame_masks[0]).mean() > 0.5
+
+
+def test_fill_by_proximity_adds_nearby_faint_gaussians_but_not_the_floor():
+    from recon3d.objects.cluster import fill_by_proximity
+
+    rng = np.random.default_rng(5)
+    core = rng.uniform([0, 0.05, 0], [0.5, 0.9, 0.5], (500, 3))  # a chair's clustered Gaussians
+    faint = core[:100] + rng.normal(0, 0.005, (100, 3))  # semi-transparent neighbours of the same chair
+    floor = rng.uniform([-1, -0.01, -1], [1.5, 0.01, 1.5], (400, 3))  # floor plane under it
+    far = rng.uniform([2, 0, 2], [3, 1, 3], (100, 3))
+    means = np.concatenate([core, faint, floor, far]).astype(np.float32)
+    opac = np.r_[np.full(500, 0.9), np.full(100, 0.15), np.full(400, 0.9), np.full(100, 0.9)].astype(np.float32)
+    labels = np.r_[np.ones(500, np.int64), np.zeros(600, np.int64)]
+    allowed = np.abs(means[:, 1]) > 0.02  # not on the floor plane (pipeline: cluster.off_structure)
+    out = fill_by_proximity(means, opac, labels, radius_m=0.02, min_opacity=0.1, allowed=allowed)
+    assert (out[:500] == 1).all()
+    assert (out[500:600] == 1).mean() > 0.9  # faint neighbours join
+    assert (out[600:1000] == 0).all()  # the floor plane is never filled
+    assert (out[1000:] == 0).all()
+    too_faint = fill_by_proximity(means, np.where(opac < 0.5, 0.05, opac), labels, radius_m=0.02, min_opacity=0.1)
+    assert (too_faint[500:600] == 0).all()
