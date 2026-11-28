@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-VERSION = 2  # v2 adds level / size / support / confidence per object and a structure block
+VERSION = 3  # v3: same schema as v2 (level / size / support / confidence, structure block); ids come from 3D instances
 
 
 @dataclass(frozen=True)

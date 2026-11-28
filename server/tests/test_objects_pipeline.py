@@ -198,7 +198,7 @@ def test_pipeline_builds_structure_furniture_and_items(tmp_path, monkeypatch):
     count = run_objects(job, PROFILES["laptop"], lambda p, m: seen.append((p, m)))
     assert tracker.closed and vlm.closed and tracker.frames_seen == N_FRAMES
     j = json.loads((job / "objects" / "objects.json").read_text(encoding="utf-8"))
-    assert j["version"] == 2 and j["frames_used"] == N_FRAMES
+    assert j["version"] == 3 and j["frames_used"] == N_FRAMES
     by_label = {o["label"]: o for o in j["objects"]}
     assert set(by_label) >= {"chair", "phone", "floor", "ceiling", "wall"}
     assert count == len(j["objects"])

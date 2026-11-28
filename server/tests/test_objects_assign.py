@@ -68,3 +68,16 @@ def test_crop_thumbnail_pads_and_limits_long_side():
     assert max(t.size) == 256 and abs(t.size[0] / t.size[1] - 2.0) < 0.05
     edge = crop_thumbnail(img, (1800, 1000, 1920, 1080))  # clipped at the image border, still an image
     assert edge.size[0] > 0 and edge.size[1] > 0
+
+
+def test_structure_assignment_keeps_instance_ids_and_accepts_instances_as_openings():
+    """v3: object ids come from the 3D clusters and are written before the structure pass; a Gaussian
+    2 cm above the floor that belongs to instance 3 stays 3, an unassigned one becomes the floor's."""
+    from recon3d.objects.cluster import Instance
+
+    room = Room(0.0, None, [])
+    positions = np.array([[0.0, 0.02, 0.0], [1.0, 0.02, 0.0], [0.0, 1.0, 0.0]])
+    ids = np.array([3, 0, 0], np.uint16)
+    door = Instance(cid=9, gaussian_idx=np.zeros(0, np.int64), center=np.zeros(3), bbox_min=np.array([-1.0, 0, -1]), bbox_max=np.array([1.0, 2.0, 1.0]), size_lwh=(1, 1, 2))
+    out, created = assign_structure(positions, room, ids, first_id=10, openings=[(9, door)])
+    assert out.tolist() == [3, 10, 0] and created == [10]  # no walls -> the "door" bbox claims nothing

@@ -84,7 +84,7 @@ def test_write_objects_produces_json_bin_and_zip(tmp_path):
     )
     assert zpath == tmp_path / "job" / "objects.zip"
     j = json.loads((out / "objects.json").read_text(encoding="utf-8"))
-    assert j["version"] == 2 and j["job_id"] == "abc123" and j["frames_used"] == 12 and j["gaussians"] == 4
+    assert j["version"] == 3 and j["job_id"] == "abc123" and j["frames_used"] == 12 and j["gaussians"] == 4
     assert j["structure"] == structure
     o = j["objects"][0]
     assert o["id"] == 1 and o["label_zh"] == "椅子" and o["thumb"] == "thumbs/1.jpg" and o["gaussian_count"] == 3
