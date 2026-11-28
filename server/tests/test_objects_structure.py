@@ -171,3 +171,66 @@ def test_floor_at_follows_a_drifting_floor():
     # outside the mapped cells -> the global value; no floor -> NaN
     assert abs(room.floor_at(np.array([[500.0, 0.0, 500.0]]))[0] - room.floor_y) < 1e-9
     assert np.isnan(Room(None, None, []).floor_at(np.array([[0.0, 0.0, 0.0]]))[0])
+
+
+# --- v3: structure fitted on the Gaussian centres (spec 2026-11-28 §3.1) ---
+
+
+def test_gaussian_points_filters_by_opacity_and_dedups():
+    from recon3d.objects.structure import gaussian_points
+
+    means = np.array([[0, 0, 0], [0.001, 0, 0], [1, 1, 1], [2, 2, 2]], dtype=np.float32)
+    opac = np.array([0.9, 0.9, 0.5, 0.1], dtype=np.float32)
+    pts = gaussian_points(means, opac, min_opacity=0.3, voxel_m=0.03)
+    assert pts.dtype == np.float32 and len(pts) == 2  # the two near-identical points collapse, the faint one is dropped
+    big = gaussian_points(np.random.default_rng(0).uniform(-5, 5, (50_000, 3)).astype(np.float32), np.ones(50_000), max_points=1000)
+    assert len(big) == 1000
+
+
+def test_table_top_is_not_the_floor():
+    """A 1.5 x 0.8 m table top at 0.75 m sits below the cameras like a floor would; the floor is the
+    lowest qualifying peak and the table is far too small to qualify on its own."""
+    x, z = _grid(-0.75, 0.75, -0.4, 0.4, step=0.03)
+    table = np.stack([x, np.full_like(x, 0.75), z], 1)
+    room = fit_room(np.concatenate([box_room(), table]), CAMS)
+    assert abs(room.floor_y) < 0.02 and len(room.walls) == 4
+    room_no_floor = fit_room(np.concatenate([box_room(floor=False), table]), CAMS)
+    assert room_no_floor.floor_y is None
+
+
+def test_corridor_with_many_wall_segments_is_capped_at_eight_walls():
+    rng = np.random.default_rng(1)
+    parts = []
+    for i in range(12):  # 12 short, offset wall segments along z, each 1.8 m long
+        z0 = i * 2.0
+        x0 = 0.0 if i % 2 == 0 else 0.6
+        zz, yy = _grid(z0, z0 + 1.8, 0.0, 2.6, step=0.05)
+        parts.append(np.stack([np.full_like(zz, x0), yy, zz], 1))
+    x, z = _grid(-1, 3, 0, 24, step=0.06)
+    parts.append(np.stack([x, np.zeros_like(x), z], 1))
+    pts = np.concatenate(parts) + rng.normal(0, 0.005, (sum(len(p) for p in parts), 3))
+    room = fit_room(pts, np.array([[1.5, 1.4, z] for z in (4.0, 12.0, 20.0)]))
+    assert abs(room.floor_y) < 0.03
+    assert 1 <= len(room.walls) <= 8
+
+
+def test_outdoor_like_cloud_has_no_walls_and_everything_is_inside():
+    rng = np.random.default_rng(2)
+    ground_x, ground_z = _grid(-6, 6, -6, 6, step=0.08)
+    ground = np.stack([ground_x, np.zeros_like(ground_x), ground_z], 1)
+    bushes = rng.uniform([-6, 0, -6], [6, 1.5, 6], (3000, 3))
+    room = fit_room(np.concatenate([ground, bushes]), np.array([[0.0, 1.5, 0.0], [3.0, 1.5, 3.0]]))
+    assert room.walls == []
+    assert room.inside_xz(np.array([[50.0, 0.0, 50.0]]), 0.3).all()
+
+
+def test_short_vertical_strips_are_not_walls():
+    """A 1 m wide cabinet side is vertical and planar but shorter than wall_min_len_m."""
+    rng = np.random.default_rng(3)
+    x, z = _grid(-3, 3, -3, 3, step=0.05)
+    floor = np.stack([x, np.zeros_like(x), z], 1)
+    zz, yy = _grid(0.0, 1.0, 0.0, 2.0, step=0.03)
+    strip = np.stack([np.full_like(zz, 1.0), yy, zz], 1)
+    pts = np.concatenate([floor, strip]) + rng.normal(0, 0.004, (len(floor) + len(strip), 3))
+    room = fit_room(pts, np.array([[0.0, 1.4, 0.0]]))
+    assert room.walls == []

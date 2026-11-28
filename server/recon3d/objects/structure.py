@@ -1,12 +1,17 @@
-"""Room structure (floor, ceiling, walls) by RANSAC plane fitting on the rendered-depth point cloud.
+"""Room structure (floor, ceiling, walls) fitted on the Gaussian centres (spec 2026-11-28 §3.1).
 
-World frame is ARCore's: +Y up, poses gravity-aligned, so horizontal / vertical planes are read off
-the normal's angle to +Y directly (spec 2026-11-08 §4.1)."""
+World frame is ARCore's: +Y up, poses gravity-aligned. Floor / ceiling are peaks of the height
+histogram, walls are vertical planes found by RANSAC (a vertical plane is a line in the top view,
+so pairs of points suffice). `gaussian_points` turns scene.ply into the input cloud; the older
+`depth_point_cloud` (v2, rendered depth) stays until the v2 pipeline is removed."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 DEFAULT_INLIER_M = 0.03
 UP = np.array([0.0, 1.0, 0.0])
@@ -119,6 +124,24 @@ def depth_point_cloud(depths, Ks_small: np.ndarray, c2w_cv: np.ndarray, voxel_m:
     return _voxel_dedup(np.concatenate(out), voxel_m)
 
 
+def gaussian_points(
+    means: np.ndarray, opacities: np.ndarray, min_opacity: float = 0.3, voxel_m: float = 0.03,
+    max_points: int = 300_000, seed: int = 0,
+) -> np.ndarray:
+    """Centres of the solid Gaussians, voxel-deduplicated at voxel_m (so fit_room's area = count x
+    voxel_m^2 holds) and capped at max_points by random subsampling. float32 [m, 3]."""
+    means = np.asarray(means, dtype=np.float32).reshape(-1, 3)
+    opac = np.asarray(opacities, dtype=np.float32).reshape(-1)
+    pts = means[opac >= min_opacity]
+    if len(pts) == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    pts = _voxel_dedup(pts.astype(np.float64), voxel_m).astype(np.float32)
+    if len(pts) > max_points:
+        rng = np.random.default_rng(seed)
+        pts = pts[np.sort(rng.choice(len(pts), max_points, replace=False))]
+    return pts
+
+
 def _height_peak(y: np.ndarray, lo: float | None, hi: float | None, bin_m: float, min_count: float, pick: str) -> float | None:
     """A horizontal surface as a *peak* of the y histogram inside (lo, hi): the smoothed count (5 bins)
     must reach min_count and stand at least 3x above the median bin — a slice through the walls of a big
@@ -222,13 +245,16 @@ def fit_room(
     merge_dist_m: float = 0.3,
     voxel_m: float = 0.03,
     iters: int = 300,
-    max_walls: int = 24,
+    max_walls: int = 8,
+    wall_min_len_m: float = 1.5,
     ransac_points: int = 200_000,
     seed: int = 0,
 ) -> Room:
     """Floor = lowest strong peak of the height histogram below the cameras, ceiling = highest strong
-    peak above them (each with a local height grid); walls = vertical planes by area, near-coplanar
-    ones merged. Area = inliers x voxel_m^2 (the cloud is voxel-deduplicated at voxel_m)."""
+    peak above them (each with a local height grid); walls = vertical planes by area, at least
+    wall_min_len_m long along the wall, near-coplanar ones merged, at most max_walls (more means the
+    capture is not one room: the smallest are dropped and a line is logged). Area = inliers x
+    voxel_m^2 (the cloud is voxel-deduplicated at voxel_m)."""
     rng = np.random.default_rng(seed)
     pts = np.asarray(points, dtype=np.float64)
     cams = np.atleast_2d(np.asarray(cam_positions, dtype=np.float64))
@@ -253,7 +279,8 @@ def fit_room(
 
     # --- walls: RANSAC on a subsample, inliers and extent from the full cloud ---
     raw: list[tuple[np.ndarray, float, np.ndarray]] = []
-    while len(remaining) >= 3 and len(raw) < max_walls:
+    rejected = 0
+    while len(remaining) >= 3 and len(raw) < max_walls + 4 and rejected < 4:
         sub = remaining if len(remaining) <= ransac_points else remaining[rng.choice(len(remaining), ransac_points, replace=False)]
         fit = _ransac_vertical(sub, wall_inlier_m, iters, rng)
         if fit is None:
@@ -262,8 +289,13 @@ def fit_room(
         inl = np.abs(remaining @ n + d) < wall_inlier_m
         if inl.sum() * area_per_pt < min_wall_area_m2:
             break
-        raw.append((n, d, remaining[inl]))
+        q = remaining[inl]
         remaining = remaining[~inl]
+        along = q @ np.array([-n[2], 0.0, n[0]])
+        if np.percentile(along, 98) - np.percentile(along, 2) < wall_min_len_m:
+            rejected += 1  # a planar strip (cabinet side, door leaf), not a wall; keep searching
+            continue
+        raw.append((n, d, q))
     # merge near-coplanar planes
     merged: list[tuple[np.ndarray, float, np.ndarray]] = []
     cos_merge = np.cos(np.radians(merge_deg))
@@ -278,6 +310,9 @@ def fit_room(
                 break
         else:
             merged.append((n, d, q))
+    if len(merged) > max_walls:
+        log.info("structure: %d vertical planes, keeping the %d largest (not a single room?)", len(merged), max_walls)
+        merged = sorted(merged, key=lambda t: -len(t[2]))[:max_walls]
     walls: list[Wall] = []
     centre = cams.mean(axis=0)
     for wid, (n, d, q) in enumerate(merged, start=1):
