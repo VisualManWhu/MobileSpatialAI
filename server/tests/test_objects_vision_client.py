@@ -83,7 +83,14 @@ def test_timeout_raises_and_close_kills(image):
     assert c.returncode is not None
 
 
-def test_default_command_points_at_the_sidecar_project():
-    c = VisionClient()
-    assert c.cmd[:4] == ["uv", "run", "--project", str(Path(__file__).resolve().parents[1] / "vision")]
-    assert c.cmd[-1] == "recon3d_vision"
+def test_default_command_prefers_the_sidecar_venv_and_strips_the_main_env(tmp_path, monkeypatch):
+    from recon3d.objects.vision_client import default_command, sidecar_env
+
+    assert default_command(tmp_path) == ["uv", "run", "--project", str(tmp_path), "--no-sync", "python", "-m", "recon3d_vision"]
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / ".venv" / "bin" / "python").write_text("")
+    assert default_command(tmp_path) == [str(tmp_path / ".venv" / "bin" / "python"), "-m", "recon3d_vision"]
+    # the server exports UV_PROJECT_ENVIRONMENT=<main venv> (run.sh); passing it on made `uv run` pick Python 3.10
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/x/main-venv")
+    assert "UV_PROJECT_ENVIRONMENT" not in sidecar_env()
+    assert VisionClient().cmd[-1] == "recon3d_vision"

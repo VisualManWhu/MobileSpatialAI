@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import subprocess
 import threading
@@ -38,8 +39,20 @@ class MaskInfo:
     area: int  # full-image pixels
 
 
-def default_command() -> list[str]:
-    return ["uv", "run", "--project", str(SIDECAR_PROJECT), "--no-sync", "python", "-m", "recon3d_vision"]
+def default_command(project: Path = SIDECAR_PROJECT) -> list[str]:
+    """The sidecar's own interpreter when its environment exists (server/vision/.venv), else `uv run`."""
+    venv_python = project / ".venv" / "bin" / "python"
+    if venv_python.is_file():
+        return [str(venv_python), "-m", "recon3d_vision"]
+    return ["uv", "run", "--project", str(project), "--no-sync", "python", "-m", "recon3d_vision"]
+
+
+def sidecar_env() -> dict[str, str]:
+    """The server runs under UV_PROJECT_ENVIRONMENT=<main venv>; that must not reach `uv run` for the sidecar."""
+    env = dict(os.environ)
+    env.pop("UV_PROJECT_ENVIRONMENT", None)
+    env.pop("VIRTUAL_ENV", None)
+    return env
 
 
 class VisionClient:
@@ -62,7 +75,7 @@ class VisionClient:
         log.info("vision sidecar: %s", " ".join(self.cmd))
         self._proc = subprocess.Popen(
             self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", bufsize=1,
+            text=True, encoding="utf-8", bufsize=1, env=sidecar_env(),
         )
         threading.Thread(target=self._pump, args=(self._proc.stdout, self._lines.put), daemon=True).start()
         threading.Thread(target=self._pump, args=(self._proc.stderr, self._stderr.append), daemon=True).start()
