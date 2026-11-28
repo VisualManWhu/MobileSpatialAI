@@ -4,8 +4,8 @@ Decisions about objects are made on surface points, not on Gaussians: a Gaussian
 semi-transparent rendering primitive, while instance segmentation wants a partition of space. For
 every keyframe the trained scene is rendered once more with the learned feature as colour plus the
 camera depth and its square, giving per pixel: feature, expected depth, depth variance and alpha.
-Pixels are kept only where the depth is trustworthy (alpha high, depth unimodal, away from mask
-boundaries) and where the point agrees with the depth seen from neighbouring keyframes; the survivors
+Pixels are kept only where the depth is trustworthy (alpha high, one dominant depth mode, away from
+mask boundaries) and where the point agrees with the depth seen from neighbouring keyframes; the survivors
 are fused on a 2 cm voxel grid with a support count that later weights the clustering.
 """
 from __future__ import annotations
@@ -19,11 +19,11 @@ import torch
 log = logging.getLogger(__name__)
 
 ALPHA_MIN = 0.9
-DEPTH_SIGMA_M = 0.03  # allowed depth std inside a pixel: base ...
-DEPTH_SIGMA_REL = 0.01  # ... plus this fraction of the depth
+DEPTH_SIGMA_M = 0.08  # allowed depth std inside the dominant mode: a 3DGS surface is a few cm thick (median 5.6 cm on the 11-09 scene), so base ...
+DEPTH_SIGMA_REL = 0.02  # ... plus this fraction of the depth
 BOUNDARY_CELLS = 2  # pixels this close to a mask boundary are discarded (depth mixes two objects)
-CONSIST_M = 0.02
-CONSIST_REL = 0.01
+CONSIST_M = 0.05  # same thickness argument for the cross-view depth agreement
+CONSIST_REL = 0.02
 MIN_CONSISTENT_VIEWS = 2
 NEIGHBOUR_VIEWS = 6
 VOXEL_M = 0.02
@@ -41,6 +41,7 @@ class SurfaceView:
     alpha: np.ndarray
     K: np.ndarray  # [3, 3] at this resolution
     c2w: np.ndarray  # [4, 4] OpenCV camera-to-world
+    peak: np.ndarray | None = None  # share of the pixel's opacity mass in the dominant depth bins (None = 1)
 
 
 @dataclass
@@ -52,26 +53,62 @@ class SurfacePoints:
 
 # ---- rendering --------------------------------------------------------------------------------
 
+DEPTH_BINS = 48
+DEPTH_MIN_M = 0.25
+DEPTH_MAX_M = 8.0
+PEAK_MIN = 0.6  # share of a pixel's opacity mass that must sit in the dominant depth bin (+-1)
+
+
+def _bin_edges(device) -> torch.Tensor:
+    return torch.logspace(np.log10(DEPTH_MIN_M), np.log10(DEPTH_MAX_M), DEPTH_BINS + 1, device=device)
+
 
 @torch.no_grad()
-def render_surface_view(splats, feat: torch.Tensor, viewmat: torch.Tensor, K: torch.Tensor, w: int, h: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """(feat [h,w,D], depth [h,w], depth_std [h,w], alpha [h,w]) for one camera; channels are alpha-
-    normalised so a half-covered pixel still reports the surface's own feature and depth."""
+def render_surface_view(splats, feat: torch.Tensor, viewmat: torch.Tensor, K: torch.Tensor, w: int, h: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(feat [h,w,D], depth [h,w], depth_std [h,w], alpha [h,w], peak [h,w]) for one camera.
+
+    A 3DGS ray is a whole distribution of depths (fog, floaters, layered semi-transparent Gaussians),
+    so the plain expected depth mixes surfaces and its variance is large almost everywhere (lab run
+    11-28: median std 0.2 m at 1.7 m). The depth is therefore read off the dominant mode: the opacity
+    mass per log-spaced depth bin is rendered (one channel per bin, plus z and z^2 per bin), the
+    bin with the most mass and its two neighbours give the surface depth, its std and `peak`, the
+    share of the pixel's mass in those bins. Features are alpha-normalised over the whole ray."""
     from gsplat import rasterization
 
+    dev = splats.means.device
     cam = splats.means @ viewmat[0, :3, :3].T + viewmat[0, :3, 3]
-    z = cam[:, 2:3]
-    colors = torch.cat([feat, z, z * z], dim=1)
-    out, alpha, _ = rasterization(
+    z = cam[:, 2]
+    edges = _bin_edges(dev)
+    b = torch.bucketize(z.clamp(DEPTH_MIN_M, DEPTH_MAX_M - 1e-6), edges) - 1
+    b = b.clamp(0, DEPTH_BINS - 1)
+    onehot = torch.zeros(len(z), DEPTH_BINS, device=dev)
+    onehot[torch.arange(len(z), device=dev), b] = 1.0
+    colors = torch.cat([feat, onehot, onehot * z[:, None], onehot * (z * z)[:, None]], dim=1)
+    common = dict(
         means=splats.means, quats=splats.quats, scales=torch.exp(splats.scales), opacities=torch.sigmoid(splats.opacities),
-        colors=colors, viewmats=viewmat, Ks=K, width=w, height=h, sh_degree=None, packed=True, render_mode="RGB",
+        viewmats=viewmat, Ks=K, width=w, height=h, sh_degree=None, packed=True, render_mode="RGB",
     )
-    a = alpha[0, ..., 0].clamp_min(1e-6)
-    out = out[0] / a[..., None]
+    out, alpha, _ = rasterization(colors=colors, **common)
+    out = out[0]
+    a = alpha[0, ..., 0]
     d = feat.shape[1]
-    depth = out[..., d]
-    var = (out[..., d + 1] - depth * depth).clamp_min(0.0)
-    return out[..., :d].cpu().numpy(), depth.cpu().numpy(), var.sqrt().cpu().numpy(), alpha[0, ..., 0].cpu().numpy()
+    f = out[..., :d] / a.clamp_min(1e-6)[..., None]
+    mass = out[..., d : d + DEPTH_BINS]
+    mz = out[..., d + DEPTH_BINS : d + 2 * DEPTH_BINS]
+    mz2 = out[..., d + 2 * DEPTH_BINS : d + 3 * DEPTH_BINS]
+    # dominant bin +- 1 neighbour
+    k3 = torch.nn.functional.avg_pool1d(mass.reshape(-1, 1, DEPTH_BINS), 3, stride=1, padding=1).reshape(h, w, DEPTH_BINS) * 3
+    best = k3.argmax(dim=-1)
+    lo = (best - 1).clamp_min(0)
+    hi = (best + 1).clamp_max(DEPTH_BINS - 1)
+    idx = torch.arange(DEPTH_BINS, device=dev).view(1, 1, -1)
+    win = (idx >= lo[..., None]) & (idx <= hi[..., None])
+    m = (mass * win).sum(-1)
+    depth = (mz * win).sum(-1) / m.clamp_min(1e-9)
+    var = ((mz2 * win).sum(-1) / m.clamp_min(1e-9) - depth * depth).clamp_min(0.0)
+    peak = m / a.clamp_min(1e-6)
+    depth = torch.where(m > 1e-6, depth, torch.zeros_like(depth))
+    return f.cpu().numpy(), depth.cpu().numpy(), var.sqrt().cpu().numpy(), a.cpu().numpy(), peak.cpu().numpy()
 
 
 # ---- per-view filtering -------------------------------------------------------------------------
@@ -97,6 +134,8 @@ def reliable_pixels(view: SurfaceView, labels: np.ndarray | None = None) -> np.n
     not next to a mask boundary."""
     ok = (view.alpha >= ALPHA_MIN) & (view.depth > 0) & np.isfinite(view.depth)
     ok &= view.depth_std <= DEPTH_SIGMA_M + DEPTH_SIGMA_REL * np.maximum(view.depth, 0)
+    if view.peak is not None:
+        ok &= view.peak >= PEAK_MIN
     if labels is not None:
         ok &= ~mask_boundary(labels)
     return ok

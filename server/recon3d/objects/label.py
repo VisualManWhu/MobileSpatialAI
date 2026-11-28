@@ -26,7 +26,8 @@ PROMPT = (
 WHERE = {"floor": "放在地面上", "on": "放在家具上", "wall": "贴墙", "ceiling": "装在天花板上", "none": "位置不明"}
 _STRIP = " \t\r\n「」『』\"'“”‘’。.!！,，、:：;；"
 
-VOTE_MIN_IOU = 0.5
+VOTE_MIN_PRECISION = 0.6  # of the instance's projected cells inside the SAM mask
+VOTE_MIN_COVERAGE = 0.4  # of the SAM mask's cells within 2 cells of a projected point
 MIN_VIEWS = 3
 TOP_K = 3
 SIZE_TOL_M = 0.1  # heights from Gaussian percentiles run short (thin tops): a 1.75 m door, a 0.46 m bench
@@ -75,9 +76,28 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return inter / int(np.logical_or(a, b).sum())
 
 
-def vote(inst: Instance, keyframes: list, min_iou: float = VOTE_MIN_IOU) -> Vote:
-    """Accumulates the concept scores of every SAM 3 mask the instance's rendered mask overlaps at
-    IoU >= min_iou; views = number of keyframes with at least one such mask."""
+def mask_match(inst_mask: np.ndarray, sam_mask: np.ndarray, min_precision: float = VOTE_MIN_PRECISION, min_coverage: float = VOTE_MIN_COVERAGE) -> bool:
+    """The instance's projected points (a possibly sparse set of cells) belong to this SAM mask when most
+    of them fall inside it (precision) and they reach over enough of it (coverage, measured after a
+    2-cell dilation so sparse projections of a dense surface still count)."""
+    from scipy.ndimage import binary_dilation
+
+    n = int(inst_mask.sum())
+    if n == 0 or not sam_mask.any():
+        return False
+    # one cell of slack on the SAM side: projected points of a small object straddle its mask's edge
+    sam_grown = binary_dilation(sam_mask, structure=np.ones((3, 3), bool))
+    precision = int((inst_mask & sam_grown).sum()) / n
+    if precision < min_precision:
+        return False
+    grown = binary_dilation(inst_mask, structure=np.ones((3, 3), bool), iterations=2)
+    coverage = int((grown & sam_mask).sum()) / int(sam_mask.sum())
+    return coverage >= min_coverage
+
+
+def vote(inst: Instance, keyframes: list, min_iou: float | None = None) -> Vote:
+    """Accumulates the concept scores of every SAM 3 mask the instance's projected mask matches
+    (mask_match); views = number of keyframes with at least one such mask."""
     v = Vote()
     for i, m in inst.frame_masks.items():
         if not m.any():
@@ -85,7 +105,7 @@ def vote(inst: Instance, keyframes: list, min_iou: float = VOTE_MIN_IOU) -> Vote
         kf = keyframes[i]
         matched = False
         for info in kf.infos:
-            if _iou(m, kf.labels == info.id) >= min_iou:
+            if mask_match(m, kf.labels == info.id):
                 matched = True
                 for concept, score in info.concepts.items():
                     v.concept_scores[concept] = v.concept_scores.get(concept, 0.0) + float(score)

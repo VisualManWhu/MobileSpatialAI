@@ -65,8 +65,8 @@ def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmat
     for i, kf in enumerate(keyframes):
         lh, lw = kf.labels.shape
         K_small = embed_mod.scaled_K(Ks[i : i + 1], lw / kf.size[1], lh / kf.size[0])
-        f, depth, std, alpha = surface_mod.render_surface_view(splats, feat, viewmats[i : i + 1], K_small, lw, lh)
-        views.append(surface_mod.SurfaceView(kf.frame_idx, f, depth, std, alpha, K_small[0].cpu().numpy().astype(np.float64), c2w_kf[i]))
+        f, depth, std, alpha, peak = surface_mod.render_surface_view(splats, feat, viewmats[i : i + 1], K_small, lw, lh)
+        views.append(surface_mod.SurfaceView(kf.frame_idx, f, depth, std, alpha, K_small[0].cpu().numpy().astype(np.float64), c2w_kf[i], peak))
     return surface_mod.build_surface(views, keyframes)
 
 

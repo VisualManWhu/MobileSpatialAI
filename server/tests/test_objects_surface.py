@@ -109,11 +109,20 @@ def test_render_surface_view_depth_matches_the_blob_and_edges_have_variance():
     splats, viewmats, Ks, W_, H_, blob = _two_blob_scene("cuda", n=800)
     feat = torch.zeros(len(splats.means), EMBED_DIM, device="cuda")
     feat[blob.cuda() == 1, 0] = 1.0
-    f, depth, std, alpha = surface.render_surface_view(splats, feat, viewmats[:1], Ks[:1], W_, H_)
-    assert f.shape == (H_, W_, EMBED_DIM) and depth.shape == (H_, W_)
+    f, depth, std, alpha, peak = surface.render_surface_view(splats, feat, viewmats[:1], Ks[:1], W_, H_)
+    assert f.shape == (H_, W_, EMBED_DIM) and depth.shape == (H_, W_) and peak.shape == (H_, W_)
+    assert (peak[alpha > 0.95] > 0.6).mean() > 0.8  # one dominant depth mode on a solid blob
     solid = alpha > 0.95
     assert solid.sum() > 50
     # the blobs sit about 2 m from the orbit camera; inside a blob the depth is unimodal
     inside = solid & (std < 0.03)
     assert inside.sum() > 20 and 1.5 < np.median(depth[inside]) < 2.5
     assert (f[inside, 0] > 0.9).any() or (f[inside, 0] < 0.1).any()  # alpha-normalised feature of the surface
+
+
+def test_peak_rule_rejects_pixels_without_a_dominant_depth():
+    v = _view(0, _cam(), 2.0)
+    v.peak = np.ones((H, W), np.float32)
+    v.peak[3, 3] = 0.4  # mass spread over several depths: fog / two surfaces
+    ok = reliable_pixels(v)
+    assert ok[4, 4] and not ok[3, 3]

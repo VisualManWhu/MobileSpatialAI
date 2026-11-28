@@ -224,3 +224,15 @@ def test_backpack_resting_on_a_sofa_cushion_is_not_part_of_the_sofa():
     means = _scene([(sofa, ps), (pack, pp)])
     labeled = [Labeled(sofa, entry("sofa"), "floor", 1.0, Vote()), Labeled(pack, entry("backpack"), "on:1", 1.0, Vote())]
     assert [k.inst.cid for k in harmony_filter(labeled, means, _room())] == [1, 2]
+
+
+def test_mask_match_accepts_sparse_projection_of_a_dense_surface_and_rejects_the_rest():
+    from recon3d.objects.label import mask_match
+
+    sam = _rect(10, 30, 10, 40)  # 20 x 30 cells
+    sparse = np.zeros((LH, LW), bool)
+    sparse[10:30:2, 10:40:2] = True  # every other cell: IoU with sam is only 0.25
+    assert mask_match(sparse, sam)
+    assert not mask_match(_rect(10, 20, 10, 20), sam)  # a quarter of the mask: coverage too low
+    assert not mask_match(_rect(25, 45, 30, 60), sam)  # mostly outside: precision too low
+    assert mask_match(sam, sam)
