@@ -61,6 +61,7 @@ VOCAB: list[VocabEntry] = [
     _e("air conditioner", "空调", "furniture", (0.2, 1.9), (0.5, 1.2), WALL, FLOOR),
     _e("water dispenser", "饮水机", "furniture", (0.8, 1.3), (0.3, 0.5), FLOOR),
     _e("sink", "水槽", "furniture", (0.1, 0.4), (0.4, 1.2), ON, FLOOR, WALL),
+    _e("coat rack", "衣架", "furniture", (1.2, 2.0), (0.3, 1.0), FLOOR, WALL),
     # --- items ---
     _e("cup", "杯子", "item", (0.05, 0.2), (0.05, 0.15), ON, FLOOR),
     _e("bottle", "瓶子", "item", (0.1, 0.4), (0.04, 0.15), ON, FLOOR),
@@ -94,6 +95,8 @@ VOCAB: list[VocabEntry] = [
     _e("basket", "篮子", "item", (0.1, 0.5), (0.2, 0.6), ON, FLOOR),
     _e("tissue box", "纸巾盒", "item", (0.05, 0.15), (0.1, 0.3), ON),
     _e("router", "路由器", "item", (0.02, 0.3), (0.1, 0.35), ON, WALL),
+    _e("clothes", "衣物", "item", (0.3, 1.4), (0.2, 0.9), ON, WALL, FLOOR, concept="hanging clothes"),
+    _e("shoulder bag", "斜挎包", "item", (0.1, 0.5), (0.2, 0.5), ON, FLOOR),
 ]
 # fmt: on
 
