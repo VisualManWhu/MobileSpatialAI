@@ -35,6 +35,13 @@ uv sync || fail "依赖安装失败。请检查网络后重试（可重复运行
 若提示 gsplat 相关错误：gsplat 预编译包下载失败（检查网络 / docs.gsplat.studio 是否可访问），
 脚本不会改为从源码编译（那需要 CUDA 工具包 nvcc）。"
 
+echo "==> 3b/4 安装物体识别子环境（server/vision：Python 3.12 + SAM 3 + Qwen3-VL，首次约 4 GB）"
+uv python install 3.12 || fail "Python 3.12 安装失败，请检查网络。"
+(cd vision && uv sync) || fail "物体识别子环境安装失败（可重复运行本脚本；需要能访问 github.com 以获取 sam3 包）。"
+if [ ! -f "$SERVER_DIR/../checkpoints/sam3/3c879f3/sam3.pt" ]; then
+  echo "提示：没有找到 SAM 3 权重 checkpoints/sam3/3c879f3/sam3.pt；物体识别前请把 sam3.pt 放到仓库根目录的 checkpoints/sam3/<版本>/ 下（见 docs/setup/02-server-lab.md）。"
+fi
+
 echo "==> 4/4 检查 GPU 是否可用"
 if ! uv run python -c "import torch, gsplat; assert torch.cuda.is_available()"; then
   cat >&2 <<'MSG'

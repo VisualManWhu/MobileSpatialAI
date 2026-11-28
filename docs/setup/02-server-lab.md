@@ -35,16 +35,25 @@ bash server/scripts/install.sh
 脚本会自动安装 uv、Python 3.10 和所有依赖（约 3 GB），**不需要管理员权限，也不需要装 CUDA 工具包**。
 最后出现 `[成功] 安装完成，GPU 可用。` 即成功。失败时按屏幕中文提示处理后重跑即可。
 
-## 第 3.5 步：预下载物体识别的模型权重（约 20 GB，建议先做）
+## 第 3.5 步：物体识别的模型权重（约 21 GB，建议先做）
 
-"识别物体"要用三个模型（Grounding DINO base、SAM 2.1 large、Qwen2.5-VL-7B）。不预下载的话，第一次点"识别物体"时才从
-Hugging Face 下载，手机上会等很久。实验室网络可直连 Hugging Face：
+"识别物体"用两个模型，跑在独立的 Python 3.12 子环境 `server/vision/`（第 3 步的 `install.sh` 已一并安装）：
 
-```bash
-bash server/scripts/predownload_models.sh server
-```
+1. **SAM 3**（分割）。权重 `sam3.pt`（3.4 GB）在 Hugging Face 上需要同意许可才能下载，服务器上不登录，
+   由你在自己电脑上下载后放到仓库根目录：
 
-看到 `[成功] 模型权重已就绪。` 即可。权重放在 `~/.cache/huggingface`。
+   ```
+   Recon3D/checkpoints/sam3/<任意版本名>/sam3.pt      例如 checkpoints/sam3/3c879f3/sam3.pt
+   ```
+
+   `checkpoints/` 不入库。路径与默认不同时，启动服务前设 `RECON3D_SAM3_CKPT=/绝对路径/sam3.pt`。
+2. **Qwen3-VL-8B**（标签确认，约 17 GB，不需要许可）。实验室网络可直连 Hugging Face：
+
+   ```bash
+   bash server/scripts/predownload_models.sh server
+   ```
+
+   看到 `[成功] 模型权重已就绪。` 即可。权重放在 `~/.cache/huggingface`。
 
 ## 第 4 步：启动（server 档位）
 

@@ -1,0 +1,51 @@
+[project]
+name = "recon3d-vision"
+version = "0.1.0"
+description = "Recon3D vision sidecar: SAM 3 concept masks and Qwen3-VL label confirmation, spoken to over JSON lines on stdio."
+# SAM 3's official package needs Python >= 3.12 and torch >= 2.7; the main server venv is held at
+# Python 3.10 / torch 2.4.1 by gsplat's prebuilt wheels, hence this separate environment.
+requires-python = ">=3.12"
+dependencies = [
+    "torch==2.8.0",
+    "torchvision==0.23.0",
+    "sam3 @ git+https://github.com/facebookresearch/sam3.git",
+    "transformers>=4.57",
+    "accelerate>=1.0",
+    "pillow>=10.0",
+    "numpy>=1.26,<2",
+    "huggingface_hub>=0.30",
+    # model_builder imports pkg_resources
+    "setuptools",
+]
+
+[project.scripts]
+recon3d-vision = "recon3d_vision.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: needs a CUDA GPU and the model weights"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["recon3d_vision"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
