@@ -60,8 +60,8 @@ def test_candidates_size_gate_rejects_wall_shaped_cluster_and_keeps_order():
     chair, _ = _inst(2, [0, 0, 0], [0.5, 0.9, 0.45])
     v = Vote({"table": 0.5, "chair": 2.0, "armchair": 1.0, "stool": 0.2, "potted plant": 0.1}, 5)
     names = [e.en for e in candidates_for(chair, v)]
-    # armchair (longest side >= 0.6), table and stool fail the size gate for a 0.5 x 0.45 x 0.9 m seat
-    assert names == ["chair", "plant"]
+    # with the 0.1 m tolerance armchair and table (longest side >= 0.6) scrape in; stool (h <= 0.8) does not; top 3 by score
+    assert names == ["chair", "armchair", "table"]
 
 
 def test_parse_answer_strips_punctuation_but_needs_an_exact_option():
