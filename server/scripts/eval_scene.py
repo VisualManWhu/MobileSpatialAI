@@ -106,6 +106,7 @@ def _refined_poses(cap, out_dir: Path, tmp: Path) -> np.ndarray:
     print("高精位姿：运行 COLMAP 优化…", flush=True)
     res = precise_pose(cap, tmp / "colmap", lambda q: None)
     print("高精位姿统计：" + json.dumps(res.stats, ensure_ascii=False), flush=True)
+    out_dir.mkdir(parents=True, exist_ok=True)  # evaluating an existing ply: the directory may not exist yet
     np.save(cached, res.c2w_cv)
     return res.c2w_cv
 

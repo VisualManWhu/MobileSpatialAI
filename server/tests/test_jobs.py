@@ -711,8 +711,9 @@ def test_cuda_fault_in_objects_restarts_process(store):
 
 
 def test_training_collapse_message_depends_on_mode():
-    """A faded scene (trainer.TrainingCollapsed) means the poses were too loose for the
-    photometric fit: in fast mode the user should switch to precise, in precise mode re-capture."""
+    """A faded scene (trainer.TrainingCollapsed): the photometric fit lost (loose ARCore poses, or a
+    capture too large for the optimiser). Fast mode suggests precise; precise mode suggests splitting
+    the capture. Neither blames the poses outright: the 11-29 flat had 1 px COLMAP poses and still faded."""
     from recon3d.jobs.worker import COLLAPSE_FAST_MESSAGE, COLLAPSE_PRECISE_MESSAGE, failure_message
     from recon3d.recon.trainer import TrainingCollapsed
 
@@ -720,6 +721,8 @@ def test_training_collapse_message_depends_on_mode():
     assert failure_message(e, "j", mode="fast") == COLLAPSE_FAST_MESSAGE
     assert failure_message(e, "j", mode="precise") == COLLAPSE_PRECISE_MESSAGE
     assert "高精" in COLLAPSE_FAST_MESSAGE
+    assert "分段" in COLLAPSE_PRECISE_MESSAGE
+    assert "位姿精度不足" not in COLLAPSE_PRECISE_MESSAGE
     assert "log.txt" not in failure_message(e, "j", mode="fast")
 
 

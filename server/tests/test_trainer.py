@@ -9,7 +9,7 @@ pytest.importorskip("gsplat")
 
 from recon3d.config import PROFILES  # noqa: E402
 from recon3d.recon.init_points import init_points  # noqa: E402
-from recon3d.recon.trainer import Splats, _enforce_cap, reg_loss, render, train  # noqa: E402
+from recon3d.recon.trainer import Splats, _enforce_cap, contributing_mask, reg_loss, render, train  # noqa: E402
 from tests.fixtures.synthetic import make_synthetic_scene  # noqa: E402
 
 
@@ -681,3 +681,16 @@ def test_check_collapse_raises_when_every_gaussian_faded():
         check_collapse(faded, COLLAPSE_CHECK_FROM)
     assert exc.value.step == COLLAPSE_CHECK_FROM
     assert abs(exc.value.max_opacity - COLLAPSE_MAX_OPACITY / 2) < 1e-6
+
+
+def test_contributing_mask_is_the_gaussians_the_image_loss_pulled_on():
+    """Frustum visibility (gsplat radii) is not enough: in a three-room flat the next room's Gaussians are
+    inside the frustum but behind a wall, get no image gradient, and the regulariser alone drove them
+    dead; MCMC then split the solid Gaussians to relocate them until the scene faded (11-29, 756 frames).
+    The regulariser therefore follows the opacity gradient of the image backward, not the radii."""
+    params = {"opacities": torch.zeros(4, requires_grad=True), "scales": torch.zeros(4, 3, requires_grad=True)}
+    assert not contributing_mask(params).any()  # before any backward
+    (torch.sigmoid(params["opacities"][[0, 2]]) * torch.tensor([1.0, 2.0])).sum().backward()
+    assert contributing_mask(params).tolist() == [True, False, True, False]
+    reg = reg_loss(params, 0.01, 0.01, contributing_mask(params))
+    assert torch.isclose(reg, torch.tensor(0.01 * 0.5 + 0.01 * 1.0), atol=1e-6)

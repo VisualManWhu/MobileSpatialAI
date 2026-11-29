@@ -214,14 +214,31 @@ def visible_mask(info: dict, n: int) -> torch.Tensor:
     return (radii > 0).any(dim=0)
 
 
+def contributing_mask(params) -> torch.Tensor:
+    """Bool [N]: which Gaussians the image loss just pulled on, i.e. whose opacity got a gradient from
+    its backward pass. Call after that backward and before the optimizer step.
+
+    gsplat's projection radii (visible_mask) say "inside the frustum"; a Gaussian of the next room,
+    in the frustum but behind a wall, has a radius and no gradient. Those are the ones the regulariser
+    must not touch (see reg_loss).
+    """
+    g = params["opacities"].grad
+    if g is None:
+        return torch.zeros(len(params["opacities"]), dtype=torch.bool, device=params["opacities"].device)
+    return g != 0
+
+
 def reg_loss(params, opacity_reg: float, scale_reg: float, visible: torch.Tensor | None = None) -> torch.Tensor:
     """Opacity and scale regularisers: opacity_reg * mean(sigmoid(opacity logits)) + scale_reg * mean(exp(log scales)).
 
-    With visible (bool [N]), the means run over the visible Gaussians only. The image loss only
-    pulls on the Gaussians the current frame sees, so a regulariser over all of them is unopposed
-    for the rest; with Adam that always-on pull wins however small its weight. In a room every
-    Gaussian is seen often enough; along a long trajectory (a 140 m walk: ~3 % of the frames) the
-    whole scene faded to transparency within 1500 steps. 0 when nothing is visible.
+    With visible (bool [N]), the means run over those Gaussians only. The image loss only pulls on
+    the Gaussians the current frame actually blends, so a regulariser over the rest is unopposed;
+    with Adam that always-on pull wins however small its weight. Two collapses, same mechanism:
+    along a 140 m walk a Gaussian is in view ~3 % of the frames and every opacity sank below 0.15 by
+    step 1500 (lab server 11-20, fixed by restricting to the frustum); in a three-room flat (11-29,
+    756 frames) the next room's Gaussians are inside the frustum yet behind a wall, got only the
+    regulariser, died, and MCMC relocation split the solid ones to replace them until nothing was
+    above 0.3 (fixed by restricting to contributing_mask). 0 when nothing is in the mask.
     """
     total = torch.zeros((), device=params["opacities"].device)
     if visible is not None:
@@ -368,8 +385,9 @@ def _cull_nonfinite(params, optimizers, state) -> int:
 
 
 class TrainingCollapsed(RuntimeError):
-    """The scene faded (no Gaussian above COLLAPSE_MAX_OPACITY): the poses are too loose for the
-    photometric fit, and carrying on only grows transparent blobs until the GPU runs out of memory."""
+    """The scene faded (no Gaussian above COLLAPSE_MAX_OPACITY): the photometric fit lost against
+    whatever lowers opacity (poses too loose for the images, or an unopposed regulariser), and
+    carrying on only grows transparent blobs until the GPU runs out of memory."""
 
     def __init__(self, step: int, max_opacity: float):
         super().__init__(f"scene collapsed at step {step}: max opacity {max_opacity:.3f} < {COLLAPSE_MAX_OPACITY}")
@@ -661,9 +679,11 @@ def train(
                 w = profile.mono_lambda + (profile.mono_lambda_end - profile.mono_lambda) * step / max(1, iters - 1)
                 loss = loss + w * ml
                 mono_used += 1
-        if profile.opacity_reg or profile.scale_reg:
-            loss = loss + reg_loss(params, profile.opacity_reg, profile.scale_reg, visible_mask(info, len(params["means"])))
         loss.backward()
+        if profile.opacity_reg or profile.scale_reg:
+            # Second, cheap backward: the regularisers pull only on the Gaussians the image loss just
+            # pulled on (see contributing_mask), never on frustum-visible but occluded ones.
+            reg_loss(params, profile.opacity_reg, profile.scale_reg, contributing_mask(params)).backward()
         if pose_opt is not None:
             pose_opt.step()
             pose_opt.zero_grad(set_to_none=True)

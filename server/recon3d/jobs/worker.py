@@ -20,8 +20,8 @@ ObjectsPipeline = Callable[[Path, OnProgress], int]
 OOM_MESSAGE = "显存不足，请降低分辨率或改用服务器"
 GPU_FAULT_MESSAGE = "服务端 GPU 出错，已自动重启，请点重试"
 SAM3_CHECKPOINT_MESSAGE = "SAM 3 权重不存在，请把 sam3.pt 放到服务器的 checkpoints/sam3/ 下"
-COLLAPSE_FAST_MESSAGE = "快速模式重建失败：手机位姿精度不足，请改用高精模式"
-COLLAPSE_PRECISE_MESSAGE = "重建失败：位姿精度不足，请放慢移动、多角度环绕后重新拍摄"
+COLLAPSE_FAST_MESSAGE = "快速模式重建失败：训练失稳（位姿不够准或场景过大），请改用高精模式"
+COLLAPSE_PRECISE_MESSAGE = "重建失败：训练失稳，请分段拍摄（一次一个房间）、放慢移动后重试"
 # Exit code the worker uses to kill the whole server after a sticky CUDA fault; the
 # keepalive wrapper restarts it with a fresh CUDA context.
 GPU_FAULT_EXIT_CODE = 3
