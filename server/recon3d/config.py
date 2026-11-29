@@ -114,7 +114,7 @@ PROFILES: dict[str, Profile] = {
         # 0.01 was tuned on the laptop (960 px, 1.5 M cap). At 1600 px the per-pixel image gradient is 2.8x
         # weaker, and in a three-room flat (11-29, 756 frames, 64 m) the regulariser's constant pull beat it:
         # solid Gaussians (opacity > 0.5) at step 4000 were 21 k with 0.01, 58 k with 0.003, 93 k with 0.001,
-        # 184 k with 0 (docs/acceptance/phase1.md section 5, conclusion 12); 0.01 faded the scene until TrainingCollapsed.
+        # 184 k with 0 (docs/acceptance/phase1.md section 5, conclusion 11); 0.01 faded the scene until TrainingCollapsed.
         opacity_reg=0.001,
         objects_vlm="Qwen/Qwen3-VL-8B-Instruct",
         objects_vlm_4bit=False,
