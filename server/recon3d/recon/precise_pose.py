@@ -65,6 +65,19 @@ def _iid(x):
     return x.id if hasattr(x, "id") else x
 
 
+def _connected_image_ids(database) -> set[int]:
+    """Image ids that take part in at least one verified (two-view geometry) pair."""
+    import pycolmap
+
+    pair_ids = database.read_two_view_geometries()[0]
+    ids: set[int] = set()
+    for pid in pair_ids:
+        a, b = pycolmap.pair_id_to_image_pair(pid)
+        ids.add(int(a))
+        ids.add(int(b))
+    return ids
+
+
 def _rotation_angle_deg(R: np.ndarray) -> float:
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1.0, 1.0))))
 
@@ -162,7 +175,17 @@ def precise_pose(cap: Capture, workdir: Path, on_progress: Callable[[float], Non
     frames_db = database.read_all_frames()
     cams = database.read_all_cameras()
     rigs = database.read_all_rigs()
+    connected = _connected_image_ids(database)
     database.close()
+
+    # Only images with at least one verified pair go into the initial reconstruction. COLMAP's
+    # database cache loads connected images only, so a registered frame it cannot find (a blurred
+    # wall with a few keypoints that matched nothing, 12-05 capture) raises IndexError
+    # ('unordered_map::at') inside incremental_mapping. Such frames stay unregistered and inherit
+    # their neighbour's correction below, like any other frame the mapper drops.
+    imgs = [im for im in imgs if im.image_id in connected]
+    frames_db = [f for f in frames_db if all(_iid(i) in connected for i in f.image_ids)]
+    log.info("precise_pose: %d/%d images connected", len(imgs), len(img_by_id))
 
     rec = pycolmap.Reconstruction()
     for c in cams:

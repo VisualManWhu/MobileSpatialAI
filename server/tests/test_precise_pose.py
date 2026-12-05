@@ -30,12 +30,17 @@ def _drifted(truth):
     return np.stack(out)
 
 
-def _loop_capture(tmp_path, blank=(), bob=0.25):
+def _loop_capture(tmp_path, blank=(), sparse=(), bob=0.25):
     truth = loop_trajectory(N, bob=bob)
     noisy = _drifted(truth)
     images = [render_room(truth[i], K, W, H) for i in range(N)]
     for b in blank:
         images[b] = np.full((H, W, 3), 128, np.uint8)
+    for b in sparse:
+        # A motion-blurred wall: a handful of SIFT keypoints, none of which match any other frame.
+        img = np.full((H, W, 3), 128, np.uint8)
+        img[100:110, 150:160] = 40
+        images[b] = img
     z = make_capture(tmp_path, n_frames=N, with_depth=False, image_width=W, image_height=H,
                      fx=280.0, fy=280.0, cx=160.0, cy=120.0,
                      poses=[_gl_colmajor(p) for p in noisy], images=images)
@@ -93,6 +98,20 @@ def test_blank_frames_unregistered_follow_neighbour_correction(tmp_path):
     exp11 = res.c2w_cv[12] @ np.linalg.inv(noisy[12]) @ noisy[11]
     assert np.allclose(res.c2w_cv[10], exp10, atol=1e-6)
     assert np.allclose(res.c2w_cv[11], exp11, atol=1e-6)
+
+
+@pytest.mark.slow
+def test_frame_with_keypoints_but_no_matches_does_not_crash_the_mapper(tmp_path):
+    """12-05 capture: a blurred wall frame had 34 keypoints and no verified pair. COLMAP's database
+    cache only loads connected images, so a registered init frame it cannot find raised
+    IndexError('unordered_map::at') inside incremental_mapping and precise mode fell back to fast."""
+    from recon3d.recon.precise_pose import precise_pose
+    cap, truth, noisy = _loop_capture(tmp_path, sparse=(10,))
+    res = precise_pose(cap, tmp_path / "colmap", lambda p: None)
+    assert not res.registered[10] and res.registered[9] and res.registered[11]
+    assert res.registered.mean() >= 0.9
+    exp10 = res.c2w_cv[9] @ np.linalg.inv(noisy[9]) @ noisy[10]
+    assert np.allclose(res.c2w_cv[10], exp10, atol=1e-6)
 
 
 @pytest.mark.slow
