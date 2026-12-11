@@ -56,9 +56,13 @@ def _vision(profile: Profile):
     return VisionClient()
 
 
-def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmats: torch.Tensor, Ks: torch.Tensor, c2w_kf: np.ndarray) -> surface_mod.SurfacePoints:
+def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmats: torch.Tensor, Ks: torch.Tensor, c2w_kf: np.ndarray,
+             lidar: list | None = None) -> surface_mod.SurfacePoints:
     """Render every keyframe at label resolution (feature, depth, depth std, alpha) and fuse the
-    reliable, multi-view-consistent pixels into the surface point cloud."""
+    reliable, multi-view-consistent pixels into the surface point cloud.
+
+    lidar: optional per-keyframe (depth_m, conf_u8) sensor maps (LiDAR captures): the surface depth then
+    comes from the sensor (upsampled to the label grid, edges dropped) and only the feature from the render."""
     if surface_fn is not None:
         return surface_fn(splats, feat, keyframes, viewmats, Ks, c2w_kf)
     views = []
@@ -66,8 +70,29 @@ def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmat
         lh, lw = kf.labels.shape
         K_small = embed_mod.scaled_K(Ks[i : i + 1], lw / kf.size[1], lh / kf.size[0])
         f, depth, std, alpha, peak = surface_mod.render_surface_view(splats, feat, viewmats[i : i + 1], K_small, lw, lh)
-        views.append(surface_mod.SurfaceView(kf.frame_idx, f, depth, std, alpha, K_small[0].cpu().numpy().astype(np.float64), c2w_kf[i], peak))
+        view = surface_mod.SurfaceView(kf.frame_idx, f, depth, std, alpha, K_small[0].cpu().numpy().astype(np.float64), c2w_kf[i], peak)
+        if lidar is not None and lidar[i] is not None:
+            view = surface_mod.with_lidar_depth(view, surface_mod.lidar_depth_on_grid(lidar[i][0], lidar[i][1], lh, lw))
+        views.append(view)
     return surface_mod.build_surface(views, keyframes)
+
+
+def _lidar_maps(cap, idx: list[int]) -> list | None:
+    """(depth_m, conf_u8 or None) per keyframe for a LiDAR capture, None for frames without depth."""
+    out = []
+    for i in idx:
+        fr = cap.frames[i]
+        if fr.depth is None:
+            out.append(None)
+            continue
+        with Image.open(cap.root / fr.depth) as im:
+            d = np.asarray(im, dtype=np.float32) / 1000.0
+        c = None
+        if fr.confidence is not None:
+            with Image.open(cap.root / fr.confidence) as im:
+                c = np.asarray(im.convert("L"), dtype=np.uint8)
+        out.append((d, c))
+    return out
 
 
 def _wall_bbox(wall: Wall, pad: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
@@ -146,7 +171,10 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         # --- surface and clustering (0.70 -> 0.90) ---
         t0 = time.monotonic()
         on_progress(0.70, STAGE_CLUSTER)
-        surf = _surface(splats, feat, keyframes, viewmats, Ks_t, c2w[kf_idx])
+        lidar = _lidar_maps(cap, kf_idx) if cap.is_lidar and profile.lidar_auto else None
+        surf = _surface(splats, feat, keyframes, viewmats, Ks_t, c2w[kf_idx], lidar)
+        if lidar is not None:
+            log("surface: LiDAR depth on the keyframes (rendered depth only for the features)")
         on_progress(0.80, STAGE_CLUSTER)
         xyz = surf.xyz.astype(np.float64)
         labels = cluster_mod.cluster_embeddings(

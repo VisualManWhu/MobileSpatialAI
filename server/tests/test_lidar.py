@@ -118,3 +118,24 @@ def test_carver_marks_free_space_only():
     c2 = Carver(ts, cloud2, n_frames=0, margin_m=0.05, dist_m=0.05, min_votes=2, device="cpu")
     assert not c2.floater_mask(near).any()
     assert carver.floater_mask(near).all()
+
+
+def test_lidar_depth_on_grid_upsamples_and_drops_edges():
+    from recon3d.objects.surface import lidar_depth_on_grid, with_lidar_depth, SurfaceView
+
+    d = np.full((4, 6), 2.0, np.float32)
+    d[:, 3:] = 1.0  # a 1 m step between columns 2 and 3
+    conf = np.full((4, 6), 255, np.uint8)
+    conf[0, 0] = 127  # medium confidence: dropped
+    g = lidar_depth_on_grid(d, conf, 8, 12)
+    assert g.shape == (8, 12)
+    # Columns next to the step (source 2 and 3 -> grid 4..7) are 0, and so are the medium-confidence cell
+    # and its neighbours (source rows/cols 0..1 -> grid 0..3): next to unknown depth may be an edge.
+    assert (g[:, 4:8] == 0).all()
+    assert (g[:4, :4] == 0).all()
+    assert np.allclose(g[4:, :4], 2.0) and np.allclose(g[:, 8:], 1.0)
+    v = SurfaceView(0, np.zeros((8, 12, 4), np.float32), np.ones((8, 12), np.float32), np.ones((8, 12), np.float32),
+                    np.full((8, 12), 0.5, np.float32), np.eye(3), np.eye(4), np.ones((8, 12), np.float32))
+    lv = with_lidar_depth(v, g)
+    assert lv.peak is None and (lv.depth_std == 0).all()
+    assert np.array_equal(lv.alpha > 0, g > 0) and np.array_equal(lv.depth, g)
