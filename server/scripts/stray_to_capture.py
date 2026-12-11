@@ -11,7 +11,9 @@ down -Z, Y up), rotated by 180 deg about the camera X axis (q = q_WA * q_AC) to 
 convention. We undo that rotation, so the package carries exactly the convention ARCore uses and the
 server needs no change. LiDAR depth is synchronous with the colour frame, so no depth_pose is written.
 
-The package uses depth_kind "raw" (unsmoothed sensor depth with a confidence map). Confidence is mapped
+The package uses depth_kind "lidar" (metric sensor depth with a confidence map; the server then applies its
+LiDAR training settings, config.LIDAR_OVERRIDES); --depth-kind raw writes the generic raw kind instead,
+for servers that predate "lidar". Confidence is mapped
 0/1/2 -> 0/127/255 so that the server's CONF_MIN = 0.5 seeds Gaussians from high-confidence pixels only;
 --keep-medium maps medium to 191 instead.
 
@@ -126,7 +128,7 @@ def find_root(src: Path, tmp: Path) -> Path:
 
 def convert(src: Path, out_zip: Path, room_id: str | None, min_move: float, min_rot: float,
             max_gap: float, keep_medium: bool, depth_multiple: int = 6,
-            per_frame_intrinsics: bool = False) -> dict:
+            per_frame_intrinsics: bool = False, depth_kind: str = "lidar") -> dict:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         root = find_root(src, tmp)
@@ -183,7 +185,7 @@ def convert(src: Path, out_zip: Path, room_id: str | None, min_move: float, min_
                 depth_wh = (d.shape[1], d.shape[0])
                 Image.fromarray(d).save(pkg / "depth" / f"{name}.png")
                 fr["depth"] = f"depth/{name}.png"
-                fr["depth_kind"] = "raw"
+                fr["depth_kind"] = depth_kind
                 fr["confidence"] = None
                 if cpath.is_file():
                     c = np.asarray(Image.open(cpath).convert("L"))
@@ -238,11 +240,13 @@ def main() -> None:
     ap.add_argument("--keep-medium", action="store_true", help="中等置信度也用于初始化点云")
     ap.add_argument("--depth-multiple", type=int, default=6,
                     help="彩色图缩放成深度图尺寸的整数倍（默认 6 倍 = 1536x1152；0 = 不缩放）")
+    ap.add_argument("--depth-kind", default="lidar", choices=["lidar", "raw"],
+                    help="帧的 depth_kind（默认 lidar；旧版服务端只认 raw）")
     ap.add_argument("--per-frame-intrinsics", action="store_true",
                     help="保留 ARKit 逐帧内参（默认整段用中位数内参，高精模式 COLMAP 只建 1 个相机）")
     a = ap.parse_args()
     stats = convert(a.src, a.out, a.room_id, a.min_move, a.min_rot, a.max_gap, a.keep_medium,
-                    a.depth_multiple, a.per_frame_intrinsics)
+                    a.depth_multiple, a.per_frame_intrinsics, a.depth_kind)
     print(json.dumps(stats, ensure_ascii=False))
 
 

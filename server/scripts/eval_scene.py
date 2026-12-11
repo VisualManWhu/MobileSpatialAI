@@ -241,6 +241,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mcmc-noise-lr", type=float, default=None, help="MCMC 位置噪声尺度（gsplat noise_lr，默认 5e5）")
     ap.add_argument("--max-scale-m", type=float, default=None, help="裁掉最长轴超过此米数的高斯（0 关闭）")
     ap.add_argument("--strategy", default=None, choices=["default", "mcmc"], help="致密化策略（default 或 mcmc）")
+    ap.add_argument("--depth-huber-delta", type=float, default=None, help="深度损失 Huber δ（米）")
+    ap.add_argument("--no-lidar-auto", action="store_true",
+                    help="LiDAR 拍摄包不自动套用 LIDAR_OVERRIDES（消融用；给出任一 LiDAR 相关参数时也自动关闭）")
+    ap.add_argument("--init-consistency-m", type=float, default=None, help="初始点云跨帧一致性容差（米，0 关闭）")
+    ap.add_argument("--init-normals", type=int, default=None, choices=[0, 1], help="按深度法向初始化为扁平圆盘（1 开 0 关）")
+    ap.add_argument("--carve-margin-m", type=float, default=None, help="自由空间剔除：深度前方的余量（米，0 关闭）")
+    ap.add_argument("--carve-dist-m", type=float, default=None, help="自由空间剔除：距深度点云超过此距离才剔除（米）")
+    ap.add_argument("--carve-min-votes", type=int, default=None, help="自由空间剔除：最少视角数")
+    ap.add_argument("--carve-frames", type=int, default=None, help="自由空间剔除：参与投票的深度帧数")
+    ap.add_argument("--mono-where-no-depth", type=int, default=None, choices=[0, 1], help="单目先验只用于无有效深度的像素（1 开 0 关）")
     ap.add_argument("--dump-pruned", action="store_true", help="把贡献度剪枝和离群点滤波移除的高斯写入 pruned.ply（需 --train）")
     args = ap.parse_args(argv)
 
@@ -270,9 +280,22 @@ def main(argv: list[str] | None = None) -> int:
             ("mcmc_noise_lr", args.mcmc_noise_lr),
             ("max_scale_m", args.max_scale_m),
             ("strategy", args.strategy),
+            ("depth_huber_delta", args.depth_huber_delta),
+            ("init_consistency_m", args.init_consistency_m),
+            ("init_normals", None if args.init_normals is None else bool(args.init_normals)),
+            ("carve_margin_m", args.carve_margin_m),
+            ("carve_dist_m", args.carve_dist_m),
+            ("carve_min_votes", args.carve_min_votes),
+            ("carve_frames", args.carve_frames),
+            ("mono_where_no_depth", None if args.mono_where_no_depth is None else bool(args.mono_where_no_depth)),
         )
         if v is not None
     }
+    from recon3d.config import LIDAR_OVERRIDES
+
+    if args.no_lidar_auto or set(overrides) & set(LIDAR_OVERRIDES):
+        # Explicit LiDAR settings win: the pipeline must not replace them with LIDAR_OVERRIDES.
+        overrides["lidar_auto"] = False
     if (overrides or args.dump_pruned) and not args.train:
         ap.error(
             "--pose-lr / --depth-lambda / --far-m / --bbox-margin-m / --support-far-m / --support-dist-m / --contrib-min-views / --contrib-min-px"

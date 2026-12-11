@@ -39,7 +39,8 @@ RESET_EVERY = 3000  # opacity reset period (upstream default)
 COLLAPSE_CHECK_FROM = 2000
 COLLAPSE_MAX_OPACITY = 0.3
 POSE_REG = 1e-2  # weight of the per-camera pose-correction penalty
-DEPTH_HUBER_DELTA = 0.1  # metres; ARCore depth noise is 5-20 cm
+DEPTH_HUBER_DELTA = 0.1  # metres; ARCore depth noise is 5-20 cm (Profile.depth_huber_delta overrides)
+DISK_FLATNESS = 0.2  # normal-seeded Gaussians: thickness along the normal relative to the disk radius
 
 
 @dataclass
@@ -294,23 +295,36 @@ def _init_params(
     device: str,
     bounds: SceneBounds | None = None,
     cloud: tuple[np.ndarray, np.ndarray] | None = None,
+    normals: np.ndarray | None = None,
 ) -> torch.nn.ParameterDict:
-    """cloud: (xyz, rgb) from init_points(ts), when the caller already computed it (for the bounds)."""
+    """cloud: (xyz, rgb) from init_points(ts), when the caller already computed it (for the bounds).
+
+    normals: optional [M,3] unit normals of the cloud (zero = unknown). Points with a normal start as flat
+    disks in the surface plane (thickness DISK_FLATNESS of the radius) instead of random-rotation spheres.
+    """
     xyz, rgb = cloud if cloud is not None else init_points(ts)
     if bounds is not None and bounds.enabled:
         keep = bounds.keep_np(xyz)
         if 0 < keep.sum() < len(xyz):
             log.info("初始点云裁掉场景范围外的 %d/%d 个点", len(xyz) - int(keep.sum()), len(xyz))
             xyz, rgb = xyz[keep], rgb[keep]
+            normals = normals[keep] if normals is not None else None
     if len(xyz) > profile.max_gaussians:
         idx = np.random.default_rng(0).choice(len(xyz), profile.max_gaussians, replace=False)
         xyz, rgb = xyz[idx], rgb[idx]
+        normals = normals[idx] if normals is not None else None
     means = torch.from_numpy(xyz).to(device)
     rgb_t = torch.from_numpy(rgb).to(device)
     n = len(means)
     dist2 = torch.from_numpy(_knn_mean_sq_dist(xyz)).to(device).clamp_min(1e-7)
     scales = torch.log(torch.sqrt(dist2))[:, None].repeat(1, 3)
     quats = torch.rand(n, 4, device=device, generator=torch.Generator(device).manual_seed(0))
+    if normals is not None:
+        from recon3d.recon.lidar_init import normal_quats
+
+        has_n = torch.from_numpy(np.abs(normals).sum(1) > 0).to(device)
+        quats[has_n] = torch.from_numpy(normal_quats(normals)).to(device)[has_n]
+        scales[has_n, 2] += math.log(DISK_FLATNESS)
     opacities = torch.logit(torch.full((n,), 0.1, device=device))
     K = (profile.sh_degree + 1) ** 2 - 1
     sh0 = ((rgb_t - 0.5) / SH_C0)[:, None, :]
@@ -482,6 +496,24 @@ def _prune_sor(params, optimizers, state, sigma: float, keep: bool = True) -> tu
     return _remove_masked(params, optimizers, state, mask, keep)
 
 
+CARVE_EVERY = 1000  # steps between free-space carving passes (plus one after training)
+
+
+@torch.no_grad()
+def _carve(params, optimizers, state, carver, relocatable: bool) -> int:
+    """Free-space carving pass (recon/carve.py). With relocatable (MCMC while relocation runs) the floaters
+    get opacity 1e-4 so MCMC reuses them; afterwards they are removed. Returns how many were marked."""
+    mask = carver.floater_mask(params["means"].detach())
+    n = int(mask.sum())
+    if n == 0 or n == len(mask):
+        return 0
+    if relocatable:
+        params["opacities"].data[mask] = torch.logit(torch.tensor(1e-4)).item()
+        return n
+    n, _ = _remove_masked(params, optimizers, state, mask, keep=False)
+    return n
+
+
 def train(
     ts: TrainingSet,
     profile: Profile,
@@ -510,7 +542,19 @@ def train(
     n_img, H, W = images.shape[:3]
     scene_scale = _scene_scale(ts.c2w.to(device))
     # The depth init cloud doubles as the support set for the bounds (see recon/bounds.py).
-    cloud = init_points(ts)
+    normals = None
+    if profile.init_consistency_m > 0 or profile.init_normals:
+        from recon3d.recon.lidar_init import lidar_init_points
+
+        xyz0, rgb0, nrm0, st = lidar_init_points(ts, consistency_m=profile.init_consistency_m)
+        cloud = (xyz0, rgb0)
+        normals = nrm0 if profile.init_normals else None
+        log.info(
+            "LiDAR 初始点云：%d 个深度样本，跨帧不一致丢弃 %d，体素融合后 %d 点（%d 个有法向）",
+            st["samples"], st["inconsistent_dropped"], st["points"], st["with_normal"],
+        )
+    else:
+        cloud = init_points(ts)
     bounds = SceneBounds.from_c2w(
         ts.c2w, profile.far_m, profile.bbox_margin_m,
         support_xyz=cloud[0], support_far_m=profile.support_far_m, support_dist_m=profile.support_dist_m,
@@ -547,7 +591,14 @@ def train(
 
     # Monocular disparity for every frame (CPU, float16), predicted before the Gaussians take the GPU.
     mono = predict_disparity(images, device) if profile.mono_lambda > 0 else None
-    params = _init_params(ts, profile, device, bounds, cloud)
+    params = _init_params(ts, profile, device, bounds, cloud, normals)
+    carver = None
+    carved = 0
+    if profile.carve_margin_m > 0:
+        from recon3d.recon.carve import Carver
+
+        carver = Carver(ts, cloud[0], profile.carve_frames, profile.carve_margin_m, profile.carve_dist_m,
+                        profile.carve_min_votes, device)
     lrs = {
         "means": 1.6e-4 * scene_scale,
         "scales": 5e-3,
@@ -663,7 +714,7 @@ def train(
                 pred = _rasterize(params, dvm, depth_Ks[i], dw, dh, 0, "ED")[0][..., 0]
             else:
                 pred = out[..., 3]
-            dl = depth_loss(pred, ts.depths[i].to(device), ts.confs[i].to(device))
+            dl = depth_loss(pred, ts.depths[i].to(device), ts.confs[i].to(device), profile.depth_huber_delta)
             if dl is not None:
                 loss = loss + profile.depth_lambda * dl
                 depth_used[i] = True
@@ -674,7 +725,14 @@ def train(
         if color is not None and profile.appearance_reg:
             loss = loss + profile.appearance_reg * color.reg()
         if mono is not None:
-            ml = pearson_patch_loss(out[0, ..., 3], mono[i].to(device), alphas[0, ..., 0] > 0.5, profile.mono_patch)
+            mmask = alphas[0, ..., 0] > 0.5
+            if profile.mono_where_no_depth and ts.depths[i] is not None and ts.confs[i] is not None:
+                # Metric depth supervises where it is valid; the relative prior only fills the gaps.
+                dvalid = (ts.confs[i].to(device) > 0).float()
+                dh, dw = dvalid.shape
+                up = F.interpolate(dvalid[None, None], size=(H, W), mode="nearest")[0, 0] > 0.5
+                mmask = mmask & ~up
+            ml = pearson_patch_loss(out[0, ..., 3], mono[i].to(device), mmask, profile.mono_patch)
             if ml is not None:
                 w = profile.mono_lambda + (profile.mono_lambda_end - profile.mono_lambda) * step / max(1, iters - 1)
                 loss = loss + w * ml
@@ -710,6 +768,8 @@ def train(
             check_collapse(params, step)
         if step in contrib_steps:
             _contrib(step)
+        if carver is not None and step > 0 and step % CARVE_EVERY == 0:
+            carved += _carve(params, optimizers, rm_state, carver, relocatable=mcmc and step < strategy.refine_stop_iter)
         if not mcmc:
             _enforce_cap(params, optimizers, state, profile.max_gaussians)
             # gsplat 1.5.3 never resets opacity (`step % reset_every == 0 & step > 0` is
@@ -729,6 +789,12 @@ def train(
         log.info("单目深度约束：%d/%d 步有可用图块（权重 %.3f → %.3f，%d px 图块）", mono_used, iters, profile.mono_lambda, profile.mono_lambda_end, profile.mono_patch)
     if use_contrib:
         _contrib(iters)
+    if carver is not None:
+        carved += _carve(params, optimizers, rm_state, carver, relocatable=False)
+        log.info(
+            "自由空间剔除（深度前方 > %.2f m、≥%d 个视角、距深度点云 > %.2f m，%d 帧深度）：共处理 %d 个高斯",
+            profile.carve_margin_m, profile.carve_min_votes, profile.carve_dist_m, len(carver.frames), carved,
+        )
     culled += _cull_outside(params, optimizers, rm_state, bounds)
     huge_culled += _cull_huge(params, optimizers, rm_state, profile.max_scale_m)
     if profile.max_scale_m > 0:

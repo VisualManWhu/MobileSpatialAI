@@ -63,6 +63,11 @@ def _run(job_dir: Path, workdir: Path, profile: Profile, on_progress: OnProgress
     from recon3d.recon.trainer import train
 
     cap = load_capture(job_dir / "capture.zip", workdir)
+    if cap.is_lidar and profile.lidar_auto:
+        from recon3d.config import apply_lidar
+
+        profile = apply_lidar(profile)
+        _log(job_dir, "LiDAR capture: LiDAR training settings on")
     note: str | None = None
     c2w_override = None
     train_start = 0.0

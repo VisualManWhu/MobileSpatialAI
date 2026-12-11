@@ -20,6 +20,27 @@ class Profile:
     # it changed the floater score by < 0.002 and PSNR by < 0.1 dB while costing +40% training time
     # (docs/acceptance/phase1.md section 5). The confidence maps act through init_points instead.
     depth_lambda: float = 0.0
+    # Huber delta (metres) of the depth loss: below it the loss is quadratic, above linear. 0.1 suits
+    # ARCore depth (5-20 cm noise); LiDAR (~1 cm) wants a few centimetres so small errors still pull.
+    depth_huber_delta: float = 0.1
+    # LiDAR captures (capture.is_lidar): apply LIDAR_OVERRIDES on top of this profile. eval_scene.py turns
+    # it off for ablations, which then set each LiDAR option explicitly.
+    lidar_auto: bool = True
+    # Initial cloud (recon/init_points.py), both opt-in: init_consistency_m > 0 keeps a depth sample only
+    # if a neighbouring frame (+-init_consistency_offsets) sees the same surface within that many metres
+    # (or cannot see it at all); init_normals seeds every Gaussian as a flat disk oriented by the depth
+    # map's normal instead of a random-rotation sphere.
+    init_consistency_m: float = 0.0
+    init_normals: bool = False
+    # Free-space carving (recon/carve.py), opt-in (carve_margin_m = 0 = off): a Gaussian whose centre lies
+    # more than carve_margin_m in front of the measured depth in at least carve_min_votes depth maps, and
+    # in front in at least half the depth maps that see it, while no depth point is within carve_dist_m,
+    # is a floater in space the sensor saw through. Where the sensor has no valid depth (glass, > 4 m,
+    # low confidence) there are no votes, so nothing is carved.
+    carve_margin_m: float = 0.0
+    carve_dist_m: float = 0.05
+    carve_min_votes: int = 2
+    carve_frames: int = 200
     # Pose refinement is opt-in (0 = off): on the office capture it lost 2.2 dB PSNR, removed fewer floaters
     # and cost +50% time (docs/acceptance/phase1.md section 5).
     pose_lr: float = 0.0
@@ -97,6 +118,9 @@ class Profile:
     mono_lambda: float = 0.1
     mono_lambda_end: float = 0.01
     mono_patch: int = 64
+    # Apply the monocular prior only on pixels without valid metric depth (conf 0: glass, beyond range,
+    # dropouts); off = everywhere, as before.
+    mono_where_no_depth: bool = False
     # Object recognition v3 (objects/pipeline.py): SAM 3 and the VLM run in the vision sidecar
     # (server/vision); the SAM 3 weights are a local file (gated on Hugging Face), the VLM is
     # downloaded. Keyframe count and embedding steps bound the per-job cost.
@@ -105,6 +129,30 @@ class Profile:
     objects_vlm_4bit: bool = True
     objects_keyframes: int = 80
     objects_embed_steps: int = 1500
+
+
+# Settings for LiDAR captures (Frame.depth_kind == "lidar"), applied by apply_lidar when lidar_auto is on.
+# Metric LiDAR depth is good enough to supervise geometry directly, so the depth loss is on (confidence
+# weighted: high 1.0, medium 0.5, low 0) with a small Huber delta, the initial cloud is filtered for
+# cross-frame consistency and seeded as surface-aligned disks, and free space the LiDAR saw through is
+# carved. Evidence: I0 ablation on the 12-05 office (iPhone 16 Pro, Stray Scanner), see docs.
+LIDAR_OVERRIDES: dict[str, object] = {
+    "depth_lambda": 0.05,
+    "depth_huber_delta": 0.02,
+    "init_consistency_m": 0.03,
+    "init_normals": True,
+    "carve_margin_m": 0.05,
+    "carve_dist_m": 0.05,
+}
+
+
+def apply_lidar(profile: "Profile") -> "Profile":
+    """profile with LIDAR_OVERRIDES applied (unchanged when lidar_auto is off)."""
+    import dataclasses
+
+    if not profile.lidar_auto:
+        return profile
+    return dataclasses.replace(profile, **LIDAR_OVERRIDES)
 
 
 PROFILES: dict[str, Profile] = {
