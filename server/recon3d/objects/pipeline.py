@@ -183,6 +183,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         # --- structure (0 -> 0.10) ---
         t0 = time.monotonic()
         lidar_structure = cap.is_lidar and profile.lidar_auto and profile.objects_lidar_structure
+        lidar_band = cap.is_lidar and profile.lidar_auto and profile.objects_lidar_structure_band
         if lidar_structure:
             # LiDAR captures: fit the room on the fused sensor cloud (metric, no floaters, ~1 cm noise).
             pts = _lidar_points(cap, c2w)
@@ -271,7 +272,7 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             point_ids[lb.inst.gaussian_idx] = k
         ids = cluster_mod.assign_gaussians(means, xyz, point_ids)
         openings = [(k, lb.inst) for k, lb in enumerate(kept, start=1) if lb.entry.en in ("door", "window")]
-        if lidar_structure:
+        if lidar_band:
             ids, structure_ids = assign_mod.assign_structure(
                 means, room, ids, first_id=len(kept) + 1, openings=openings,
                 plane_band_m=LIDAR_PLANE_BAND_M, normals=_gaussian_normals(splats),
