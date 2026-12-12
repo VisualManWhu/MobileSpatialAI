@@ -170,3 +170,17 @@ def test_normal_loss_zero_for_matching_plane_and_positive_when_tilted():
     d = tilted.clone().requires_grad_(True)
     normal_loss(d, n, ok, conf, K).backward()
     assert d.grad is not None and torch.isfinite(d.grad).all()
+
+
+def test_assign_structure_band_and_normals():
+    from recon3d.objects.assign import assign_structure
+    from recon3d.objects.structure import Room
+
+    room = Room(floor_y=0.0, ceiling_y=None, walls=[])
+    p = np.array([[0, 0.07, 0], [0, 0.07, 1], [0, 0.03, 2], [0, 0.2, 3]], float)
+    n = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 0], [0, 1, 0]], float)  # floor-like, upright, unknown, floor-like but high
+    ids = np.zeros(4, np.uint16)
+    old, _ = assign_structure(p, room, ids, 1, [])
+    assert old.tolist() == [0, 0, 1, 0]  # 5 cm band
+    new, _ = assign_structure(p, room, ids, 1, [], plane_band_m=0.08, normals=n)
+    assert new.tolist() == [1, 0, 1, 0]  # 8 cm band; the upright Gaussian (e.g. a chair leg) stays out

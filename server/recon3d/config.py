@@ -51,6 +51,12 @@ class Profile:
     # Depth loss on a separate expected-depth render at the depth map's own size (opt-in): lets LiDAR captures
     # train at the camera's full resolution (1920x1440) although 256x192 does not divide it evenly.
     depth_render_native: bool = False
+    # Object recognition on LiDAR captures (lidar_auto on): objects_lidar_structure fits floor / ceiling /
+    # walls on the fused LiDAR cloud and assigns Gaussians within 8 cm whose normal agrees;
+    # objects_lidar_surface takes the keyframe surface depth from the sensor. The latter is off: on the
+    # 12-05 office it found 54 objects against 62 with the rendered surface (REPORT.md section 4).
+    objects_lidar_structure: bool = True
+    objects_lidar_surface: bool = False
     # Pose refinement is opt-in (0 = off): on the office capture it lost 2.2 dB PSNR, removed fewer floaters
     # and cost +50% time (docs/acceptance/phase1.md section 5).
     pose_lr: float = 0.0
