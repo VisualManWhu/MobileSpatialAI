@@ -55,9 +55,12 @@ MERGE_OVERLAP = 0.3  # |A n B| / min(|A|, |B|) of dilated voxel sets
 MIN_FRAMES = 3
 MIN_SIDE_M, MAX_SIDE_M = 0.04, 3.0
 ASSIGN_M = 0.03
+# Off: on the reviewed 12-05 office it removed 6 wrong but also 3 right objects (a plant, a strip light);
+# objects without Gaussians of their own still have their box and evidence photos.
+DROP_WITHOUT_GAUSSIANS = False
 CLAIM_MARGIN_M = 0.03  # new objects take unassigned or structure Gaussians inside their box grown by this
 DUP_OVERLAP = 0.3  # same-label box overlap (of the smaller box) that makes a new object a partial duplicate
-LAMP_BELOW_CEILING_M = 0.3  # a "ceiling light" this far below the ceiling is a reflection (glass, screens)
+LAMP_BELOW_CEILING_M = 0.2  # a lamp this far below the ceiling is a reflection (reviewed 12-05 office: 22 of 31 lamps, all wrong; the 9 right ones sit within 0.11 m)
 SYNONYMS = [{"monitor", "tv"}, {"table", "desk"}]
 # Easily confused labels: the VLM must pick the label against these alternatives (and 其他 / 杂物).
 CONFUSABLE = {"speaker": ["电脑机箱"], "monitor": ["电脑机箱", "杂物"], "tv": ["显示器", "杂物"], "box": ["杂物", "纸袋"],
@@ -435,7 +438,7 @@ def main() -> None:
             for c, en, zh, level, ans in accepted:
                 l, w, h = c["size"]
                 is_lamp = ("灯" in zh) or ("light" in en) or ("lamp" in en)
-                if is_lamp and ceil_y is not None and float(c["center"][1]) < ceil_y - LAMP_BELOW_CEILING_M and "ceiling" in en:
+                if is_lamp and ceil_y is not None and float(c["center"][1]) < ceil_y - LAMP_BELOW_CEILING_M:
                     rejected.append((c, "reflection", ans))
                     continue
                 if en in CONFUSABLE:
@@ -496,7 +499,7 @@ def main() -> None:
                 inbox = np.all((spos >= c["bmin"] - CLAIM_MARGIN_M) & (spos <= c["bmax"] + CLAIM_MARGIN_M), axis=1)
                 from_struct = np.nonzero(inbox & np.isin(ids2, struct_ids))[0]
                 take = np.union1d(take, from_struct)
-                if len(take) == 0:
+                if len(take) == 0 and DROP_WITHOUT_GAUSSIANS:
                     rejected.append((c, "no_gaussians", ans))
                     continue
             oid = next_id
