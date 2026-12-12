@@ -4,9 +4,10 @@
 #   1. convert to a capture package (depth_kind lidar, 1536x1152, median intrinsics, video offset auto)
 #   2. train, precise mode, server profile; LiDAR captures get config.LIDAR_OVERRIDES automatically
 #   3. object recognition step 1 (v3.1)
-#   4. step 2: 600 frames, concepts + "small object", rules v44 (observation cache kept for --post-only reruns)
+#   4. step 2: 600 frames, concepts + "small object", rules v44 (observation cache kept for --cache reruns)
 #   5. SPZ export with SH degree 3 (for the web viewer's ?sh=)
-# Needs ffmpeg on PATH (or a stand-in), the server venv, and the vision sidecar environment.
+# Needs ffmpeg on PATH (or a stand-in), the server venv, and the vision sidecar environment. From a git worktree
+# set RECON3D_SAM3_CKPT to the main checkout's SAM 3 checkpoint. See docs/iphone-lidar.md.
 set -euo pipefail
 SRC=$1; WORK=$2; ROOM=${3:-iphone}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

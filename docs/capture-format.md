@@ -54,8 +54,10 @@ ARCore CPU 图像，传感器原始方向（横屏），不旋转。文件缺失
 
 `format_version: 2` 在 v1 基础上为每帧增加两个字段和一类文件，其余完全不变；服务端同时支持 v1 和 v2。
 
-- `depth_kind`: `"raw"` 或 `"smooth"`，缺省为 `"smooth"`，其他值报“frames.jsonl 格式错误”。
-  `"raw"` 为 ARCore Raw Depth（未平滑、未填洞）；`"smooth"` 为 `acquireDepthImage16Bits` 的平滑深度。
+- `depth_kind`: `"raw"`、`"smooth"` 或 `"lidar"`，缺省为 `"smooth"`，其他值报“frames.jsonl 格式错误”。
+  `"raw"` 为 ARCore Raw Depth（未平滑、未填洞）；`"smooth"` 为 `acquireDepthImage16Bits` 的平滑深度；
+  `"lidar"` 为 iPhone LiDAR 深度（Stray Scanner 转换而来，见 [iphone-lidar.md](iphone-lidar.md)），置信度为 ARKit 的 0/1/2
+  映射到 0/127/255。所有有深度的帧都是 `"lidar"` 时，服务端自动套用 LiDAR 训练设置（`config.LIDAR_OVERRIDES`）。
 - `confidence`: 路径（如 `"conf/000001.png"`）或 null。8 位灰度 PNG，与深度图同尺寸，0..255，255 最可信；
   没有 raw depth 的帧为 null。有 `confidence` 时文件必须存在，缺失报“缺少置信度图”。
 - 对 v1 包和 `confidence` 为 null 的帧，服务端使用启发式置信度：按像素与 4 邻域的最大深度跳变 g 计算
