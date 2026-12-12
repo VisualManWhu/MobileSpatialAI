@@ -56,9 +56,13 @@ def _vision(profile: Profile):
     return VisionClient()
 
 
-def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmats: torch.Tensor, Ks: torch.Tensor, c2w_kf: np.ndarray) -> surface_mod.SurfacePoints:
+def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmats: torch.Tensor, Ks: torch.Tensor, c2w_kf: np.ndarray,
+             lidar: list | None = None) -> surface_mod.SurfacePoints:
     """Render every keyframe at label resolution (feature, depth, depth std, alpha) and fuse the
-    reliable, multi-view-consistent pixels into the surface point cloud."""
+    reliable, multi-view-consistent pixels into the surface point cloud.
+
+    lidar: optional per-keyframe (depth_m, conf_u8) sensor maps (LiDAR captures): the surface depth then
+    comes from the sensor (upsampled to the label grid, edges dropped) and only the feature from the render."""
     if surface_fn is not None:
         return surface_fn(splats, feat, keyframes, viewmats, Ks, c2w_kf)
     views = []
@@ -66,8 +70,79 @@ def _surface(splats, feat: torch.Tensor, keyframes: list[KeyframeMasks], viewmat
         lh, lw = kf.labels.shape
         K_small = embed_mod.scaled_K(Ks[i : i + 1], lw / kf.size[1], lh / kf.size[0])
         f, depth, std, alpha, peak = surface_mod.render_surface_view(splats, feat, viewmats[i : i + 1], K_small, lw, lh)
-        views.append(surface_mod.SurfaceView(kf.frame_idx, f, depth, std, alpha, K_small[0].cpu().numpy().astype(np.float64), c2w_kf[i], peak))
+        view = surface_mod.SurfaceView(kf.frame_idx, f, depth, std, alpha, K_small[0].cpu().numpy().astype(np.float64), c2w_kf[i], peak)
+        if lidar is not None and lidar[i] is not None:
+            view = surface_mod.with_lidar_depth(view, surface_mod.lidar_depth_on_grid(lidar[i][0], lidar[i][1], lh, lw))
+        views.append(view)
     return surface_mod.build_surface(views, keyframes)
+
+
+LIDAR_PLANE_BAND_M = 0.08  # structure band for LiDAR captures (with the normal test)
+FLAT_RATIO = 0.3  # a Gaussian whose shortest axis is < this x its longest has a usable normal
+
+
+def _gaussian_normals(splats) -> np.ndarray:
+    """[N,3] world normal (shortest axis) of flat Gaussians, zero for round ones."""
+    q = torch.nn.functional.normalize(splats.quats.detach().float(), dim=-1).cpu().numpy()
+    s = np.exp(splats.scales.detach().float().cpu().numpy())
+    w, x, y, z = q.T
+    R = np.stack([
+        np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+        np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+        np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1),
+    ], 1)  # [N,3,3], columns = local axes
+    k = s.argmin(1)
+    n = R[np.arange(len(k)), :, k]
+    flat = s.min(1) < FLAT_RATIO * s.max(1)
+    return np.where(flat[:, None], n, 0.0)
+
+
+def _lidar_points(cap, c2w: np.ndarray, step: int = 3, conf_min: int = 200, max_depth_m: float = 5.0,
+                  voxel_m: float = 0.03, max_points: int = 300_000, seed: int = 0) -> np.ndarray:
+    """High-confidence LiDAR samples of every step-th frame in world coordinates (c2w: the poses the scene
+    was trained with), voxel-deduplicated like gaussian_points so fit_room's area estimate holds."""
+    from recon3d.objects.structure import _voxel_dedup
+
+    W, H = cap.manifest.image_width, cap.manifest.image_height
+    out = []
+    for i in range(0, len(cap.frames), step):
+        fr = cap.frames[i]
+        if fr.depth is None or fr.confidence is None:
+            continue
+        with Image.open(cap.root / fr.depth) as im:
+            d = np.asarray(im, dtype=np.float64) / 1000.0
+        with Image.open(cap.root / fr.confidence) as im:
+            c = np.asarray(im.convert("L"))
+        dh, dw = d.shape
+        fx, fy, cx, cy = fr.fx * dw / W, fr.fy * dh / H, fr.cx * dw / W, fr.cy * dh / H
+        v, u = np.nonzero((c >= conf_min) & (d > 0.1) & (d <= max_depth_m))
+        z = d[v, u]
+        P = np.stack([(u - cx) / fx * z, (v - cy) / fy * z, z], 1)
+        out.append(P @ c2w[i][:3, :3].T + c2w[i][:3, 3])
+    if not out:
+        return np.zeros((0, 3), dtype=np.float32)
+    pts = _voxel_dedup(np.concatenate(out), voxel_m).astype(np.float32)
+    if len(pts) > max_points:
+        pts = pts[np.sort(np.random.default_rng(seed).choice(len(pts), max_points, replace=False))]
+    return pts
+
+
+def _lidar_maps(cap, idx: list[int]) -> list | None:
+    """(depth_m, conf_u8 or None) per keyframe for a LiDAR capture, None for frames without depth."""
+    out = []
+    for i in idx:
+        fr = cap.frames[i]
+        if fr.depth is None:
+            out.append(None)
+            continue
+        with Image.open(cap.root / fr.depth) as im:
+            d = np.asarray(im, dtype=np.float32) / 1000.0
+        c = None
+        if fr.confidence is not None:
+            with Image.open(cap.root / fr.confidence) as im:
+                c = np.asarray(im.convert("L"), dtype=np.uint8)
+        out.append((d, c))
+    return out
 
 
 def _wall_bbox(wall: Wall, pad: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
@@ -107,7 +182,13 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
 
         # --- structure (0 -> 0.10) ---
         t0 = time.monotonic()
-        pts = gaussian_points(means, opac)
+        lidar_structure = cap.is_lidar and profile.lidar_auto and profile.objects_lidar_structure
+        lidar_band = cap.is_lidar and profile.lidar_auto and profile.objects_lidar_structure_band
+        if lidar_structure:
+            # LiDAR captures: fit the room on the fused sensor cloud (metric, no floaters, ~1 cm noise).
+            pts = _lidar_points(cap, c2w)
+        else:
+            pts = gaussian_points(means, opac)
         room = fit_room(pts, c2w[:, :3, 3])
         on_progress(0.10, STAGE_STRUCTURE)
         walls_ok = room.encloses(c2w[:, :3, 3])
@@ -146,7 +227,10 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
         # --- surface and clustering (0.70 -> 0.90) ---
         t0 = time.monotonic()
         on_progress(0.70, STAGE_CLUSTER)
-        surf = _surface(splats, feat, keyframes, viewmats, Ks_t, c2w[kf_idx])
+        lidar = _lidar_maps(cap, kf_idx) if cap.is_lidar and profile.lidar_auto and profile.objects_lidar_surface else None
+        surf = _surface(splats, feat, keyframes, viewmats, Ks_t, c2w[kf_idx], lidar)
+        if lidar is not None:
+            log("surface: LiDAR depth on the keyframes (rendered depth only for the features)")
         on_progress(0.80, STAGE_CLUSTER)
         xyz = surf.xyz.astype(np.float64)
         labels = cluster_mod.cluster_embeddings(
@@ -188,7 +272,13 @@ def run_objects(job_dir: Path, profile: Profile, on_progress: OnProgress) -> int
             point_ids[lb.inst.gaussian_idx] = k
         ids = cluster_mod.assign_gaussians(means, xyz, point_ids)
         openings = [(k, lb.inst) for k, lb in enumerate(kept, start=1) if lb.entry.en in ("door", "window")]
-        ids, structure_ids = assign_mod.assign_structure(means, room, ids, first_id=len(kept) + 1, openings=openings)
+        if lidar_band:
+            ids, structure_ids = assign_mod.assign_structure(
+                means, room, ids, first_id=len(kept) + 1, openings=openings,
+                plane_band_m=LIDAR_PLANE_BAND_M, normals=_gaussian_normals(splats),
+            )
+        else:
+            ids, structure_ids = assign_mod.assign_structure(means, room, ids, first_id=len(kept) + 1, openings=openings)
         structure_kinds: list[tuple[str, Wall | None]] = []
         if room.floor_y is not None:
             structure_kinds.append(("floor", None))

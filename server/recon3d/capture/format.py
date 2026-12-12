@@ -53,7 +53,9 @@ class Frame(BaseModel):
     # v2: optional 8-bit confidence PNG (same size as depth, 255 = most reliable) and the
     # kind of depth it describes; v1 packages get the defaults.
     confidence: str | None = None
-    depth_kind: Literal["raw", "smooth"] = "smooth"
+    # "lidar": metric time-of-flight depth (iPhone LiDAR via Stray Scanner, ~1 cm noise) with ARKit
+    # confidence; turns on the LiDAR training settings (config.LIDAR_OVERRIDES).
+    depth_kind: Literal["raw", "smooth", "lidar"] = "smooth"
     # v2: pose of the camera frame the depth image was computed for (raw depth lags the
     # camera frame by 30-1800 ms on Pixel devices). Same convention as `pose`; None =
     # the depth belongs to this frame's own pose.
@@ -66,6 +68,12 @@ class Capture(BaseModel):
     manifest: Manifest
     frames: list[Frame]
     root: Path
+
+    @property
+    def is_lidar(self) -> bool:
+        """True when every frame that has depth carries LiDAR depth (and at least one does)."""
+        kinds = [fr.depth_kind for fr in self.frames if fr.depth is not None]
+        return bool(kinds) and all(k == "lidar" for k in kinds)
 
 
 def _safe_extract(zf: zipfile.ZipFile, dest: Path) -> None:

@@ -111,6 +111,53 @@ def render_surface_view(splats, feat: torch.Tensor, viewmat: torch.Tensor, K: to
     return f.cpu().numpy(), depth.cpu().numpy(), var.sqrt().cpu().numpy(), a.cpu().numpy(), peak.cpu().numpy()
 
 
+# ---- LiDAR depth instead of the rendered depth --------------------------------------------------
+
+LIDAR_EDGE_M = 0.05  # depth range in a 3x3 neighbourhood above max(this, LIDAR_EDGE_REL x depth) = discontinuity
+LIDAR_EDGE_REL = 0.03
+LIDAR_CONF_MIN = 100  # 8-bit confidence (ARKit high = 255, medium = 127): high and medium
+
+
+def lidar_depth_on_grid(depth_m: np.ndarray, conf_u8: np.ndarray | None, h: int, w: int) -> np.ndarray:
+    """Metric depth [h, w] on a label grid from a sensor depth map that spans the same field of view.
+
+    Nearest-neighbour upsampling (no blending across edges); cells whose source pixel is low-confidence,
+    invalid or next to a depth discontinuity get 0 (no surface point there)."""
+    d = np.asarray(depth_m, np.float64)
+    dh, dw = d.shape
+    ok = np.isfinite(d) & (d > 0)
+    if conf_u8 is not None:
+        ok &= np.asarray(conf_u8) >= LIDAR_CONF_MIN
+    pad = np.pad(np.where(ok, d, np.nan), 1, mode="edge")
+    win = np.stack([pad[1 + dy : 1 + dy + dh, 1 + dx : 1 + dx + dw] for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+    with np.errstate(invalid="ignore"):
+        rng = np.nanmax(win, 0) - np.nanmin(win, 0)
+        edge = ~np.isfinite(win).all(0) | (rng > np.maximum(LIDAR_EDGE_M, LIDAR_EDGE_REL * d))
+    good = np.where(ok & ~edge, d, 0.0)
+    vs = np.minimum(((np.arange(h) + 0.5) * dh / h).astype(np.int64), dh - 1)
+    us = np.minimum(((np.arange(w) + 0.5) * dw / w).astype(np.int64), dw - 1)
+    return good[vs][:, us].astype(np.float32)
+
+
+def with_lidar_depth(view: "SurfaceView", lidar: np.ndarray) -> "SurfaceView":
+    """The view with LiDAR depth wherever the sensor measured (zero spread, full weight, dominant-mode test
+    passed); elsewhere (glass, beyond range, low confidence, depth edges) the rendered depth and its
+    reliability tests stay, so coverage is never below the render-only surface. The feature is the render's.
+
+    First run (12-05 office) used LiDAR cells only: 85.6 k surface points and 9 objects, because about half
+    of the cells are below high confidence and every cell next to them was dropped as a possible edge."""
+    valid = lidar > 0
+    peak = view.peak if view.peak is not None else np.ones_like(lidar, np.float32)
+    return SurfaceView(
+        view.frame_idx, view.feat,
+        np.where(valid, lidar, view.depth).astype(np.float32),
+        np.where(valid, 0.0, view.depth_std).astype(np.float32),
+        np.where(valid, 1.0, view.alpha).astype(np.float32),
+        view.K, view.c2w,
+        np.where(valid, 1.0, peak).astype(np.float32),
+    )
+
+
 # ---- per-view filtering -------------------------------------------------------------------------
 
 
