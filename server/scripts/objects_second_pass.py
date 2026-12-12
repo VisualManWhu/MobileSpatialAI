@@ -113,6 +113,92 @@ def size_lwh(pts: np.ndarray) -> tuple[float, float, float]:
     return float(max(ext)), float(min(ext)), h
 
 
+def fix_boxes(obj_dir: Path, pos: np.ndarray, prev: np.ndarray, max1: int) -> list[dict]:
+    """Second-step objects only, ids kept (reviewed 12-05 office: radiator / bin boxes 1-2 m too large, one bin
+    split in two).
+    1. Robust extent: the object's Gaussians on a 4 cm grid, largest 26-connected component, 2-98 percentile
+       box; Gaussians outside it (+2 cm) go back to their pre-claim owner (structure or none).
+    2. Same-object merge: same label (or synonym), boxes intersect, and overlap >= 30% of the smaller box or
+       centres within 0.3 m -> merged into the earlier object. Touching is not enough (side-by-side desks /
+       monitors / radiators; back-to-back monitors 0.24 m apart do not intersect)."""
+    from scipy import ndimage
+
+    doc = json.loads((obj_dir / "objects.json").read_text())
+    ids = np.fromfile(obj_dir / "objects.bin", "<u2").copy()
+    alive = {o["id"] for o in doc["objects"]}
+    log: list[dict] = []
+
+    def lwh(p):
+        xz = p[:, [0, 2]] - p[:, [0, 2]].mean(0)
+        _, _, vt = np.linalg.svd(xz, full_matrices=False)
+        pr = xz @ vt.T
+        e = np.percentile(pr, 98, 0) - np.percentile(pr, 2, 0)
+        return [float(max(e)), float(min(e)), float(np.percentile(p[:, 1], 98) - np.percentile(p[:, 1], 2))]
+
+    objs = sorted(doc["objects"], key=lambda o: o["id"])
+    for o in objs:
+        if o["id"] <= max1 or o.get("level") == "structure":
+            continue
+        m = ids == o["id"]
+        p = pos[m]
+        if len(p) < 10:
+            continue
+        k = np.floor((p - p.min(0)) / 0.04).astype(int)
+        grid = np.zeros(k.max(0) + 1, bool)
+        grid[tuple(k.T)] = True
+        lab, _ = ndimage.label(grid, structure=np.ones((3, 3, 3)))
+        pl = lab[tuple(k.T)]
+        q = p[pl == Counter(pl.tolist()).most_common(1)[0][0]]
+        lo, hi = np.percentile(q, 2, 0), np.percentile(q, 98, 0)
+        inside = np.all((p >= lo - 0.02) & (p <= hi + 0.02), 1)
+        out_idx = np.nonzero(m)[0][~inside]
+        back = prev[out_idx]
+        ids[out_idx] = np.where(np.isin(back, list(alive)) & (back != o["id"]), back, 0)
+        old = [round(x, 2) for x in o["size"]]
+        o["bbox"] = {"min": [float(x) for x in lo], "max": [float(x) for x in hi]}
+        o["center"] = [float(x) for x in q.mean(0)]
+        o["size"] = lwh(q)
+        o["gaussian_count"] = int((ids == o["id"]).sum())
+        if max(old) > 1.2 * max(o["size"]) + 0.05:
+            log.append({"id": o["id"], "label": o["label"], "fix": "box", "old_size": old, "new_size": [round(x, 2) for x in o["size"]]})
+
+    def ovl(x, y):
+        lo = np.maximum(x["bbox"]["min"], y["bbox"]["min"]); hi = np.minimum(x["bbox"]["max"], y["bbox"]["max"])
+        inter = float(np.prod(np.clip(hi - lo, 0, None)))
+        vx = float(np.prod(np.subtract(x["bbox"]["max"], x["bbox"]["min"]))); vy = float(np.prod(np.subtract(y["bbox"]["max"], y["bbox"]["min"])))
+        return inter / max(min(vx, vy), 1e-12)
+
+    keep: list[dict] = []
+    for o in objs:
+        if o["id"] > max1 and o.get("level") != "structure":
+            tgt = next((t for t in keep if t.get("level") != "structure"
+                        and (t["label"] == o["label"] or any({t["label"], o["label"]} <= s_ for s_ in SYNONYMS))
+                        and ovl(t, o) > 0
+                        and (ovl(t, o) >= 0.3 or float(np.linalg.norm(np.subtract(t["center"], o["center"]))) < 0.3)), None)
+            if tgt is not None:
+                ids[ids == o["id"]] = tgt["id"]
+                tgt["views"] = int(tgt.get("views", 0) + o.get("views", 0))
+                tgt["bbox"] = {"min": [float(x) for x in np.minimum(tgt["bbox"]["min"], o["bbox"]["min"])],
+                               "max": [float(x) for x in np.maximum(tgt["bbox"]["max"], o["bbox"]["max"])]}
+                q = pos[ids == tgt["id"]]
+                if len(q) >= 10:
+                    tgt["center"] = [float(x) for x in q.mean(0)]
+                    tgt["size"] = lwh(q)
+                tgt["gaussian_count"] = int(len(q))
+                (obj_dir / "thumbs" / f"{o['id']}.jpg").unlink(missing_ok=True)
+                log.append({"id": o["id"], "label": o["label"], "fix": "merged_into", "into": tgt["id"]})
+                continue
+        keep.append(o)
+    doc["objects"] = keep
+    (obj_dir / "objects.json").write_text(json.dumps(doc, ensure_ascii=False))
+    ids.astype("<u2").tofile(obj_dir / "objects.bin")
+    zp = obj_dir.parent / "objects.zip"  # write_objects zipped the table before these fixes
+    if zp.exists():
+        zp.unlink()
+        shutil.make_archive(str(zp.with_suffix("")), "zip", obj_dir)
+    return log
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("job_dir", type=Path)
@@ -120,8 +206,10 @@ def main() -> None:
     ap.add_argument("--frames", type=int, default=600)
     ap.add_argument("--agnostic", nargs="*", default=["small object"])
     ap.add_argument("--threshold", type=float, default=0.5)
-    ap.add_argument("--rules", choices=["v4", "v41"], default="v41",
-                    help="v41: step-1 R1/R2, lamp-height, own-Gaussian, duplicate and confusable-label checks; v4: none")
+    ap.add_argument("--rules", choices=["v4", "v41", "v43"], default="v43",
+                    help="v43 (default, reviewed 12-05 office): step-1 R1/R2, lamp height, duplicates, structure "
+                         "claiming, then robust boxes and same-object merging; v41: v43 without the box step plus "
+                         "the confusable-label VLM check; v4: none")
     a = ap.parse_args()
     t_all = time.monotonic()
     job, out = a.job_dir, a.out_dir
@@ -144,7 +232,7 @@ def main() -> None:
     spos = spl["pos"].astype(np.float64)
     assert len(spos) == len(ids1)
     removed1 = []
-    if a.rules == "v41":
+    if a.rules in ("v41", "v43"):
         # R1 / R2 (reviewed 12-05 office: 6 of 14 wrong objects, 0 of 45 right ones): a monitor / tv on the
         # floor, or thicker than 0.3 m and seen in fewer than 20 views, is not a screen.
         keep1 = []
@@ -432,7 +520,7 @@ def main() -> None:
                 continue
             level = "furniture" if max(l, w, h) > 0.6 else "item"
             accepted.append((c, en.lower(), zh, level, ans))
-        if a.rules == "v41":
+        if a.rules in ("v41", "v43"):
             ceil_y = (doc.get("structure") or {}).get("ceiling_y")
             checked = []
             for c, en, zh, level, ans in accepted:
@@ -441,7 +529,7 @@ def main() -> None:
                 if is_lamp and ceil_y is not None and float(c["center"][1]) < ceil_y - LAMP_BELOW_CEILING_M:
                     rejected.append((c, "reflection", ans))
                     continue
-                if en in CONFUSABLE:
+                if en in CONFUSABLE and a.rules == "v41":
                     opts = [zh] + CONFUSABLE[en] + ["其他"]
                     gp = Path(td) / f"chk_{len(checked)}.jpg"
                     c["grid"].save(gp, quality=90)
@@ -462,6 +550,7 @@ def main() -> None:
 
         # ---- write objects_v4 ---------------------------------------------------------------
         ids2 = ids1.copy()
+        pre_claim = ids1.copy()
         free_g = np.nonzero(ids1 == 0)[0]
         fk = keys_of(spos[free_g])
         next_id = max(o["id"] for o in objs1) + 1
@@ -486,7 +575,7 @@ def main() -> None:
             return float(inter / max(min(np.prod(a1 - a0), np.prod(b1 - b0)), 1e-12))
 
         for c, en, zh, level, ans in sorted(accepted, key=lambda t: np.prod(t[0]["bmax"] - t[0]["bmin"])):
-            if a.rules == "v41":
+            if a.rules in ("v41", "v43"):
                 dup = next((p for p in placed if (p["label"] == en or any({p["label"], en} <= s_ for s_ in SYNONYMS))
                             and overlap(c["bmin"], c["bmax"], p["bmin"], p["bmax"]) > DUP_OVERLAP), None)
                 if dup is not None:
@@ -494,7 +583,7 @@ def main() -> None:
                     continue
             near = np.isin(fk, dilate(c["keys"]))
             take = free_g[near]
-            if a.rules == "v41":
+            if a.rules in ("v41", "v43"):
                 # flat things on walls / ceiling (lamps, radiators, thermostats): their Gaussians went to structure
                 inbox = np.all((spos >= c["bmin"] - CLAIM_MARGIN_M) & (spos <= c["bmax"] + CLAIM_MARGIN_M), axis=1)
                 from_struct = np.nonzero(inbox & np.isin(ids2, struct_ids))[0]
@@ -519,6 +608,10 @@ def main() -> None:
                              "negatives": c["negatives"], "size": [round(v, 2) for v in c["size"]], "gaussians": int(len(take)), "check": c.get("check"),
                              "concept_votes": dict(c["concepts"].most_common(3)), "sources": dict(c["srcs"])})
         write_objects(out / "objects", job.name, len(fidx), ids2, recs, [], structure=doc.get("structure"))
+        fixes = []
+        if a.rules == "v43":
+            fixes = fix_boxes(out / "objects", spos, pre_claim, max(o["id"] for o in objs1) if objs1 else 0)
+            say(f"box fixes: {sum(f['fix'] == 'box' for f in fixes)} refitted, {sum(f['fix'] == 'merged_into' for f in fixes)} merged")
         rej_dir = out / "rejected"
         rej_dir.mkdir(exist_ok=True)
         rej_meta = []
@@ -534,7 +627,7 @@ def main() -> None:
         (out / "pass2.json").write_text(json.dumps({
             "frames": len(fidx), "agnostic_prompts": a.agnostic, "rules": a.rules, "step1_removed": removed1,
             "timings": timings, "new_objects": new_meta,
-            "rejected": rej_meta, "conflicts": conflicts, "step1_extra_views": step1_extra, "log": log_lines,
+            "rejected": rej_meta, "conflicts": conflicts, "box_fixes": fixes, "step1_extra_views": step1_extra, "log": log_lines,
         }, ensure_ascii=False, indent=1))
         say(f"wrote {out / 'objects'}: {len(recs)} records ({len(new_meta)} new); timings {timings}")
     finally:
