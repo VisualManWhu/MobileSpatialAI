@@ -55,6 +55,18 @@ MERGE_OVERLAP = 0.3  # |A n B| / min(|A|, |B|) of dilated voxel sets
 MIN_FRAMES = 3
 MIN_SIDE_M, MAX_SIDE_M = 0.04, 3.0
 ASSIGN_M = 0.03
+CLAIM_MARGIN_M = 0.03  # new objects take unassigned or structure Gaussians inside their box grown by this
+DUP_OVERLAP = 0.3  # same-label box overlap (of the smaller box) that makes a new object a partial duplicate
+LAMP_BELOW_CEILING_M = 0.3  # a "ceiling light" this far below the ceiling is a reflection (glass, screens)
+SYNONYMS = [{"monitor", "tv"}, {"table", "desk"}]
+# Easily confused labels: the VLM must pick the label against these alternatives (and 其他 / 杂物).
+CONFUSABLE = {"speaker": ["电脑机箱"], "monitor": ["电脑机箱", "杂物"], "tv": ["显示器", "杂物"], "box": ["杂物", "纸袋"],
+              "bag": ["杂物"], "keyboard": ["杂物"]}
+OPEN_EN = {"电脑机箱": "computer case", "纸袋": "paper bag"}
+CHECK_PROMPT = (
+    "这是同一个室内物体的几张照片，最长边约 {l:.2f} 米、高约 {h:.2f} 米。它最可能是下列哪一个：{options}？"
+    "只回答其中一个名称。"
+)
 OPEN_PROMPT = (
     "这是同一个室内物体的几张照片，它的最长边约 {l:.2f} 米、高约 {h:.2f} 米。这是什么物体？"
     "用「中文名/english name」的格式回答（名称不超过 6 个汉字）；如果这不是一个独立的物体"
@@ -105,6 +117,8 @@ def main() -> None:
     ap.add_argument("--frames", type=int, default=600)
     ap.add_argument("--agnostic", nargs="*", default=["small object"])
     ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument("--rules", choices=["v4", "v41"], default="v41",
+                    help="v41: step-1 R1/R2, lamp-height, own-Gaussian, duplicate and confusable-label checks; v4: none")
     a = ap.parse_args()
     t_all = time.monotonic()
     job, out = a.job_dir, a.out_dir
@@ -122,10 +136,26 @@ def main() -> None:
     doc = json.loads((job / "objects" / "objects.json").read_text())
     objs1 = doc["objects"]
     by_id = {o["id"]: o for o in objs1}
-    ids1 = np.fromfile(job / "objects" / "objects.bin", "<u2")
+    ids1 = np.fromfile(job / "objects" / "objects.bin", "<u2").copy()
     spl = np.frombuffer((job / "scene.splat").read_bytes(), dtype=SPLAT_DTYPE)
     spos = spl["pos"].astype(np.float64)
     assert len(spos) == len(ids1)
+    removed1 = []
+    if a.rules == "v41":
+        # R1 / R2 (reviewed 12-05 office: 6 of 14 wrong objects, 0 of 45 right ones): a monitor / tv on the
+        # floor, or thicker than 0.3 m and seen in fewer than 20 views, is not a screen.
+        keep1 = []
+        for o in objs1:
+            if o.get("level") != "structure" and o["label"] in ("monitor", "tv"):
+                th = sorted(o.get("size", [0, 0, 0])[:2])[0]
+                if o.get("support") == "floor" or (th > 0.3 and o.get("views", 0) < 20):
+                    removed1.append({"id": o["id"], "label": o["label"], "rule": "R1 floor" if o.get("support") == "floor" else "R2 thick"})
+                    ids1[ids1 == o["id"]] = 0
+                    continue
+            keep1.append(o)
+        objs1 = keep1
+        by_id = {o["id"]: o for o in objs1}
+        print(f"step-1 rules removed {len(removed1)}: {removed1}")
     occ_keys = keys_of(spos[ids1 > 0])
     occ_ids = ids1[ids1 > 0]
     order = np.argsort(occ_keys, kind="stable")
@@ -399,6 +429,31 @@ def main() -> None:
                 continue
             level = "furniture" if max(l, w, h) > 0.6 else "item"
             accepted.append((c, en.lower(), zh, level, ans))
+        if a.rules == "v41":
+            ceil_y = (doc.get("structure") or {}).get("ceiling_y")
+            checked = []
+            for c, en, zh, level, ans in accepted:
+                l, w, h = c["size"]
+                is_lamp = ("灯" in zh) or ("light" in en) or ("lamp" in en)
+                if is_lamp and ceil_y is not None and float(c["center"][1]) < ceil_y - LAMP_BELOW_CEILING_M and "ceiling" in en:
+                    rejected.append((c, "reflection", ans))
+                    continue
+                if en in CONFUSABLE:
+                    opts = [zh] + CONFUSABLE[en] + ["其他"]
+                    gp = Path(td) / f"chk_{len(checked)}.jpg"
+                    c["grid"].save(gp, quality=90)
+                    ans2 = client.ask(gp, CHECK_PROMPT.format(l=max(l, w), h=h, options="、".join(opts))).strip(_STRIP)
+                    asks += 1
+                    c["check"] = ans2
+                    if ans2 == zh:
+                        pass
+                    elif ans2 in OPEN_EN:
+                        en, zh, ans = OPEN_EN[ans2], ans2, f"{ans} -> {ans2}"
+                    else:
+                        rejected.append((c, "confusable", f"{ans} -> {ans2}"))
+                        continue
+                checked.append((c, en, zh, level, ans))
+            accepted = checked
         timings["vlm_s"] = round(time.monotonic() - t1, 1)
         say(f"accepted {len(accepted)}, rejected {len(rejected)} ({dict(Counter(r[1] for r in rejected))}), {asks} VLM asks")
 
@@ -418,36 +473,64 @@ def main() -> None:
         for t in (job / "objects" / "thumbs").glob("*.jpg"):
             shutil.copy(t, out / "objects" / "thumbs" / t.name)
         new_meta = []
-        for c, en, zh, level, ans in accepted:
+        struct_ids = [o["id"] for o in objs1 if o.get("level") == "structure"]
+        placed: list[dict] = [{"label": o["label"], "bmin": np.array(o["bbox"]["min"]), "bmax": np.array(o["bbox"]["max"])}
+                              for o in objs1 if o.get("level") != "structure"]
+
+        def overlap(a0, a1, b0, b1):
+            lo, hi = np.maximum(a0, b0), np.minimum(a1, b1)
+            inter = np.prod(np.clip(hi - lo, 0, None))
+            return float(inter / max(min(np.prod(a1 - a0), np.prod(b1 - b0)), 1e-12))
+
+        for c, en, zh, level, ans in sorted(accepted, key=lambda t: np.prod(t[0]["bmax"] - t[0]["bmin"])):
+            if a.rules == "v41":
+                dup = next((p for p in placed if (p["label"] == en or any({p["label"], en} <= s_ for s_ in SYNONYMS))
+                            and overlap(c["bmin"], c["bmax"], p["bmin"], p["bmax"]) > DUP_OVERLAP), None)
+                if dup is not None:
+                    rejected.append((c, "duplicate", ans))
+                    continue
+            near = np.isin(fk, dilate(c["keys"]))
+            take = free_g[near]
+            if a.rules == "v41":
+                # flat things on walls / ceiling (lamps, radiators, thermostats): their Gaussians went to structure
+                inbox = np.all((spos >= c["bmin"] - CLAIM_MARGIN_M) & (spos <= c["bmax"] + CLAIM_MARGIN_M), axis=1)
+                from_struct = np.nonzero(inbox & np.isin(ids2, struct_ids))[0]
+                take = np.union1d(take, from_struct)
+                if len(take) == 0:
+                    rejected.append((c, "no_gaussians", ans))
+                    continue
             oid = next_id
             next_id += 1
-            near = np.isin(fk, dilate(c["keys"]))
-            ids2[free_g[near]] = oid
-            free_g, fk = free_g[~near], fk[~near]
+            ids2[take] = oid
+            keepf = ~np.isin(free_g, take)
+            free_g, fk = free_g[keepf], fk[keepf]
+            placed.append({"label": en, "bmin": c["bmin"], "bmax": c["bmax"]})
+            near = np.zeros(len(take), bool) | True  # gaussian_count below
             c["grid"].save(out / "objects" / "thumbs" / f"{oid}.jpg", quality=85)
             l, w, h = c["size"]
             recs.append(ObjectRecord(
                 id=oid, label=en, label_zh=zh, score=1.0, views=len(c["frames"]), center=tuple(map(float, c["center"])),
-                bbox_min=tuple(map(float, c["bmin"])), bbox_max=tuple(map(float, c["bmax"])), gaussian_count=int(near.sum()),
+                bbox_min=tuple(map(float, c["bmin"])), bbox_max=tuple(map(float, c["bmax"])), gaussian_count=int(len(take)),
                 level=level, size=(l, w, h), support="none", confidence=round(len(c["frames"]) / (len(c["frames"]) + c["negatives"]), 3)))
             new_meta.append({"id": oid, "label": en, "label_zh": zh, "vlm_answer": ans, "frames": len(c["frames"]),
-                             "negatives": c["negatives"], "size": [round(v, 2) for v in c["size"]], "gaussians": int(near.sum()),
+                             "negatives": c["negatives"], "size": [round(v, 2) for v in c["size"]], "gaussians": int(len(take)), "check": c.get("check"),
                              "concept_votes": dict(c["concepts"].most_common(3)), "sources": dict(c["srcs"])})
         write_objects(out / "objects", job.name, len(fidx), ids2, recs, [], structure=doc.get("structure"))
         rej_dir = out / "rejected"
         rej_dir.mkdir(exist_ok=True)
         rej_meta = []
         for n, (c, why, ans) in enumerate(rejected):
-            if why == "vlm" and "grid" in c:
+            if "grid" in c:
                 c["grid"].save(rej_dir / f"{n}.jpg", quality=80)
             rej_meta.append({"n": n, "why": why, "vlm_answer": ans, "frames": len(c["frames"]), "negatives": c.get("negatives"),
                              "size": [round(v, 2) for v in c["size"]], "concepts": dict(c["concepts"].most_common(3)),
-                             "image": f"rejected/{n}.jpg" if (why == "vlm" and "grid" in c) else None})
+                             "image": f"rejected/{n}.jpg" if "grid" in c else None})
         step1_extra = [{"id": oid, "label": by_id[oid]["label"], "extra_views": len(v), "votes": dict(votes1[oid].most_common(4))}
                        for oid, v in sorted(views1.items())]
         timings["total_s"] = round(time.monotonic() - t_all, 1)
         (out / "pass2.json").write_text(json.dumps({
-            "frames": len(fidx), "agnostic_prompts": a.agnostic, "timings": timings, "new_objects": new_meta,
+            "frames": len(fidx), "agnostic_prompts": a.agnostic, "rules": a.rules, "step1_removed": removed1,
+            "timings": timings, "new_objects": new_meta,
             "rejected": rej_meta, "conflicts": conflicts, "step1_extra_views": step1_extra, "log": log_lines,
         }, ensure_ascii=False, indent=1))
         say(f"wrote {out / 'objects'}: {len(recs)} records ({len(new_meta)} new); timings {timings}")
