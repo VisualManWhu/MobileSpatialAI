@@ -128,7 +128,7 @@ def find_root(src: Path, tmp: Path) -> Path:
 
 def convert(src: Path, out_zip: Path, room_id: str | None, min_move: float, min_rot: float,
             max_gap: float, keep_medium: bool, depth_multiple: int = 6,
-            per_frame_intrinsics: bool = False, depth_kind: str = "lidar") -> dict:
+            per_frame_intrinsics: bool = False, depth_kind: str = "lidar", video_offset: int | None = None) -> dict:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         root = find_root(src, tmp)
@@ -136,10 +136,19 @@ def convert(src: Path, out_zip: Path, room_id: str | None, min_move: float, min_
         if not rows:
             raise SystemExit("odometry.csv 是空的")
         video = decode_video(root / "rgb.mp4", tmp / "video")
-        n = min(len(rows), len(video))
-        if len(rows) != len(video):
-            print(f"warning: 视频 {len(video)} 帧，odometry {len(rows)} 行，按前 {n} 帧对应", file=sys.stderr)
-        rows = rows[:n]
+        # Video frame k belongs to odometry row k + offset. Stray Scanner's encoder can drop the first
+        # frame(s): the 12-05 office recording has 2648 video frames for 2649 rows, and pairing frame k with
+        # row k put every image one frame (67 ms, ~3 deg of hand rotation) off its pose; COLMAP poses agree
+        # with row k + 1 (median rotation 1.1 deg vs 2.9 deg). Auto: the missing frames are at the start.
+        off = video_offset if video_offset is not None else len(rows) - len(video)
+        if not 0 <= off <= 3:
+            print(f"warning: 视频 {len(video)} 帧、odometry {len(rows)} 行，相差过大，按 offset 0 对应", file=sys.stderr)
+            off = 0 if video_offset is None else off
+        n = min(len(video), len(rows) - off)
+        if off or len(rows) != len(video):
+            print(f"视频 {len(video)} 帧，odometry {len(rows)} 行：视频第 k 帧对应 odometry 第 k+{off} 行，共 {n} 帧", file=sys.stderr)
+        rows = rows[off : off + n]
+        video = video[:n]
         src_w, src_h = Image.open(video[0]).size
         dpng = sorted((root / "depth").glob("*.png"))
         dw, dh = Image.open(dpng[0]).size if dpng else (src_w, src_h)
@@ -219,7 +228,7 @@ def convert(src: Path, out_zip: Path, room_id: str | None, min_move: float, min_
         path_len = float(np.linalg.norm(np.diff(pos, axis=0), axis=1).sum()) if len(pos) > 1 else 0.0
         total = conf_hist.sum()
         return {
-            "recorded_frames": len(rows), "keyframes": len(frames),
+            "recorded_frames": len(rows), "video_offset": off, "keyframes": len(frames),
             "with_depth": sum(f["depth"] is not None for f in frames),
             "image": f"{img_w}x{img_h} (source {src_w}x{src_h})",
             "intrinsics": "per-frame" if per_frame_intrinsics else [round(v, 2) for v in K_med], "depth": f"{depth_wh[0]}x{depth_wh[1]}" if depth_wh else None,
@@ -242,11 +251,13 @@ def main() -> None:
                     help="彩色图缩放成深度图尺寸的整数倍（默认 6 倍 = 1536x1152；0 = 不缩放）")
     ap.add_argument("--depth-kind", default="lidar", choices=["lidar", "raw"],
                     help="帧的 depth_kind（默认 lidar；旧版服务端只认 raw）")
+    ap.add_argument("--video-offset", type=int, default=None,
+                    help="视频第 k 帧对应 odometry 第 k+offset 行（默认自动：odometry 行数 − 视频帧数，即开头丢帧）")
     ap.add_argument("--per-frame-intrinsics", action="store_true",
                     help="保留 ARKit 逐帧内参（默认整段用中位数内参，高精模式 COLMAP 只建 1 个相机）")
     a = ap.parse_args()
     stats = convert(a.src, a.out, a.room_id, a.min_move, a.min_rot, a.max_gap, a.keep_medium,
-                    a.depth_multiple, a.per_frame_intrinsics, a.depth_kind)
+                    a.depth_multiple, a.per_frame_intrinsics, a.depth_kind, a.video_offset)
     print(json.dumps(stats, ensure_ascii=False))
 
 
