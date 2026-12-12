@@ -126,10 +126,10 @@ def test_lidar_depth_on_grid_upsamples_and_drops_edges():
     d = np.full((4, 6), 2.0, np.float32)
     d[:, 3:] = 1.0  # a 1 m step between columns 2 and 3
     conf = np.full((4, 6), 255, np.uint8)
-    conf[0, 0] = 127  # medium confidence: dropped
+    conf[0, 0] = 50  # low confidence: dropped
     g = lidar_depth_on_grid(d, conf, 8, 12)
     assert g.shape == (8, 12)
-    # Columns next to the step (source 2 and 3 -> grid 4..7) are 0, and so are the medium-confidence cell
+    # Columns next to the step (source 2 and 3 -> grid 4..7) are 0, and so are the low-confidence cell
     # and its neighbours (source rows/cols 0..1 -> grid 0..3): next to unknown depth may be an edge.
     assert (g[:, 4:8] == 0).all()
     assert (g[:4, :4] == 0).all()
@@ -137,5 +137,9 @@ def test_lidar_depth_on_grid_upsamples_and_drops_edges():
     v = SurfaceView(0, np.zeros((8, 12, 4), np.float32), np.ones((8, 12), np.float32), np.ones((8, 12), np.float32),
                     np.full((8, 12), 0.5, np.float32), np.eye(3), np.eye(4), np.ones((8, 12), np.float32))
     lv = with_lidar_depth(v, g)
-    assert lv.peak is None and (lv.depth_std == 0).all()
-    assert np.array_equal(lv.alpha > 0, g > 0) and np.array_equal(lv.depth, g)
+    valid = g > 0
+    # LiDAR where measured, the render (depth 1, std 1, alpha 0.5, peak 1) elsewhere.
+    assert np.array_equal(lv.depth[valid], g[valid]) and (lv.depth[~valid] == 1).all()
+    assert (lv.depth_std[valid] == 0).all() and (lv.depth_std[~valid] == 1).all()
+    assert (lv.alpha[valid] == 1).all() and (lv.alpha[~valid] == 0.5).all()
+    assert (lv.peak == 1).all()
