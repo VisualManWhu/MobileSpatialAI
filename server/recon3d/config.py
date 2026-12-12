@@ -135,9 +135,14 @@ class Profile:
 # Metric LiDAR depth is good enough to supervise geometry directly, so the depth loss is on (confidence
 # weighted: high 1.0, medium 0.5, low 0) with a small Huber delta, the initial cloud is filtered for
 # cross-frame consistency and seeded as surface-aligned disks, and free space the LiDAR saw through is
-# carved. Evidence: I0 ablation on the 12-05 office (iPhone 16 Pro, Stray Scanner), see docs.
+# carved. Evidence: I0 ablation on the 12-05 office (iPhone 16 Pro, Stray Scanner, 1298 frames, fast mode;
+# ~/AutoNavRobot/iphone_captures/results/REPORT.md): against the default profile, rendered-depth error vs
+# LiDAR median 24.6 -> 3.4 cm, opaque Gaussians > 10 cm from the LiDAR surface 8.6% -> 4.5%, LiDAR points
+# to nearest Gaussian 5.6 -> 3.3 cm, PSNR 24.09 -> 23.84 dB. depth_lambda 0.05 and 0.2 barely moved the
+# geometry (with a 2 cm Huber delta the loss gradient is tiny next to the photometric one); 1.0 halved the
+# depth error, 5.0 brought it to the LiDAR noise level.
 LIDAR_OVERRIDES: dict[str, object] = {
-    "depth_lambda": 0.05,
+    "depth_lambda": 5.0,
     "depth_huber_delta": 0.02,
     "init_consistency_m": 0.03,
     "init_normals": True,
