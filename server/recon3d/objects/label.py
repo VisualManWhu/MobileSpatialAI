@@ -395,16 +395,41 @@ def label_instances(
     say = log_fn or (lambda s: log.info("%s", s))
     asks = 0
     chosen: list[Labeled] = []
+    # Debug: RECON3D_OBJECTS_DEBUG=<dir> writes a crop grid and a JSON line for every dropped instance.
+    import os as _os
+
+    debug_dir = _os.environ.get("RECON3D_OBJECTS_DEBUG")
+
+    def dump(inst, reason: str, info: dict) -> None:
+        if not debug_dir:
+            return
+        import json as _json
+
+        d = Path(debug_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            crops_ = crops_for(inst, frames, keyframes, best_views(inst, viewmats))
+        except Exception:  # noqa: BLE001 - debug output only
+            crops_ = []
+        name = f"{reason}_{inst.cid}.jpg"
+        if crops_:
+            grid(crops_).save(d / name, quality=85)
+        rec = {"cid": int(inst.cid), "reason": reason, "size_lwh": [round(float(x), 2) for x in inst.size_lwh],
+               "image": name if crops_ else None, **info}
+        with open(d / "dropped.jsonl", "a", encoding="utf-8") as f:
+            f.write(_json.dumps(rec, ensure_ascii=False) + "\n")
     order = sorted(instances, key=lambda it: -volume(it))
     for inst in order:
         v = vote(inst, keyframes)
         if v.views < MIN_VIEWS:
             say(f"inst {inst.cid}: {v.views} matched views, dropped")
+            dump(inst, "views", {"views": int(v.views), "votes": {k: round(float(s), 2) for k, s in sorted(v.concept_scores.items(), key=lambda kv: -kv[1])[:3]}})
             continue
         options = candidates_for(inst, v, floor_y=None if room.floor_y is None else float(room.floor_at(inst.center[None])[0]))
         l, w, h = inst.size_lwh
         if not options:
             say(f"inst {inst.cid} ({l:.2f}x{w:.2f}x{h:.2f} m, {v.views} views): no candidate passes the size gate; votes {dict(sorted(v.concept_scores.items(), key=lambda kv: -kv[1])[:3])}")
+            dump(inst, "sizegate", {"views": int(v.views), "votes": {k: round(float(s), 2) for k, s in sorted(v.concept_scores.items(), key=lambda kv: -kv[1])[:3]}})
             continue
         views = best_views(inst, viewmats)
         crops = crops_for(inst, frames, keyframes, views)
@@ -412,6 +437,7 @@ def label_instances(
         asks += 1
         if entry is None:
             say(f"inst {inst.cid} ({l:.2f}x{w:.2f}x{h:.2f} m, {v.views} views, options {[e.zh for e in options]}) -> rejected")
+            dump(inst, "vlm", {"views": int(v.views), "options": [e.zh for e in options]})
             continue
         chosen.append(Labeled(inst, entry, "none", confidence(v, entry, options), v))
         say(f"inst {inst.cid} ({l:.2f}x{w:.2f}x{h:.2f} m, {v.views} views, options {[e.zh for e in options]}) -> {entry.zh}")
