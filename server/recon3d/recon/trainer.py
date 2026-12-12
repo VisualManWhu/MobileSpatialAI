@@ -664,7 +664,13 @@ def train(
         color_opt = torch.optim.Adam(color.parameters(), lr=profile.appearance_lr)
     # Depth usability is decided once per frame; per-step cost is a list lookup.
     has_depth = [ts.depths[i] is not None for i in range(n_img)]
-    depth_ok = [use_depth and _depth_loss_usable(ts, i, H, W) for i in range(n_img)]
+    if profile.depth_render_native:
+        # Every depth frame gets its own expected-depth render at the depth map's size (depth K = image K
+        # scaled to the depth grid), so the image no longer has to be an integer multiple of the depth map.
+        depth_ok = [use_depth and ts.depths[i] is not None and i < len(ts.confs) and ts.confs[i] is not None
+                    for i in range(n_img)]
+    else:
+        depth_ok = [use_depth and _depth_loss_usable(ts, i, H, W) for i in range(n_img)]
     # Frames whose depth was captured from its own pose get a second, depth-only render
     # from that pose at the depth map's size (viewmat + K per frame, None = pooled path).
     depth_vms = [None] * n_img
@@ -673,6 +679,8 @@ def train(
         if not depth_ok[i]:
             continue
         dv = _depth_view(ts, i)
+        if dv is None and profile.depth_render_native:
+            dv = ts.c2w[i]
         if dv is not None:
             depth_vms[i] = torch.linalg.inv(dv.to(device))[None]
             depth_Ks[i] = _depth_K(ts, i, H, W).to(device)[None]
@@ -732,14 +740,17 @@ def train(
                 depth_used[i] = True
             else:
                 _warn_skip(i, "没有可用的深度像素（置信度全为 0）")
-            if profile.normal_lambda > 0 and depth_vms[i] is None:
+            if profile.normal_lambda > 0:
                 from recon3d.recon.lidar_losses import depth_normals_t, normal_loss
 
                 dh, dw = ts.depths[i].shape[-2:]
                 dK = _depth_K(ts, i, H, W).to(device).float()
                 if i not in sensor_normals:
                     sensor_normals[i] = depth_normals_t(ts.depths[i].to(device).float(), dK)
-                pooled = F.avg_pool2d(pred[None], kernel_size=(H // dh, W // dw))[0, 0]
+                if depth_vms[i] is None:
+                    pooled = F.avg_pool2d(pred[None], kernel_size=(H // dh, W // dw))[0, 0]
+                else:
+                    pooled = pred if pred.dim() == 2 else pred[0]
                 nl = normal_loss(pooled, *sensor_normals[i], ts.confs[i].to(device), dK)
                 if nl is not None:
                     loss = loss + profile.normal_lambda * nl

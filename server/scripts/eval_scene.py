@@ -253,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mono-where-no-depth", type=int, default=None, choices=[0, 1], help="单目先验只用于无有效深度的像素（1 开 0 关）")
     ap.add_argument("--blur-weight-rel", type=float, default=None, help="运动模糊降权：低于该倍数×中位清晰度的帧光度权重线性降到 0（0 关闭）")
     ap.add_argument("--normal-lambda", type=float, default=None, help="渲染深度法向与传感器深度法向的一致性损失权重（0 关闭）")
+    ap.add_argument("--depth-render-native", type=int, default=None, choices=[0, 1], help="深度损失按深度图自身尺寸单独渲染（1 开 0 关）")
+    ap.add_argument("--max-image-side", type=int, default=None, help="训练图像最长边（像素）")
     ap.add_argument("--dump-pruned", action="store_true", help="把贡献度剪枝和离群点滤波移除的高斯写入 pruned.ply（需 --train）")
     args = ap.parse_args(argv)
 
@@ -292,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
             ("mono_where_no_depth", None if args.mono_where_no_depth is None else bool(args.mono_where_no_depth)),
             ("blur_weight_rel", args.blur_weight_rel),
             ("normal_lambda", args.normal_lambda),
+            ("depth_render_native", None if args.depth_render_native is None else bool(args.depth_render_native)),
+            ("max_image_side", args.max_image_side),
         )
         if v is not None
     }

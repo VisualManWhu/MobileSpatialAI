@@ -694,3 +694,20 @@ def test_contributing_mask_is_the_gaussians_the_image_loss_pulled_on():
     assert contributing_mask(params).tolist() == [True, False, True, False]
     reg = reg_loss(params, 0.01, 0.01, contributing_mask(params))
     assert torch.isclose(reg, torch.tensor(0.01 * 0.5 + 0.01 * 1.0), atol=1e-6)
+
+
+@pytest.mark.gpu
+def test_depth_render_native_uses_non_divisible_depth(synthetic_ts, caplog):
+    """LiDAR at a size that does not divide the image (and no depth pose): the pooled path cannot use it,
+    depth_render_native renders the expected depth at the depth map's own size instead; the normal loss
+    runs on that render too."""
+    tr = synthetic_ts[0]
+    n = len(tr.c2w)
+    H, W = tr.images.shape[1:3]
+    small = [torch.nn.functional.interpolate(d[None, None], size=(H // 5 + 1, W // 5 + 1), mode="nearest")[0, 0] for d in tr.depths]
+    ts = dataclasses.replace(tr, depths=small, confs=[torch.ones_like(d) for d in small])
+    p = dataclasses.replace(PROFILES["laptop"], iterations=600, depth_lambda=0.05, depth_render_native=True, normal_lambda=0.05)
+    with caplog.at_level(logging.INFO, logger="recon3d.recon.trainer"):
+        train(ts, p, on_progress=lambda p: None)
+    assert any(f"深度约束用于 {n}/{n} 个有深度的帧（其中 {n} 帧按深度自身位姿单独渲染）" in r.getMessage() for r in caplog.records)
+    assert any("法向一致性约束" in r.getMessage() for r in caplog.records)
