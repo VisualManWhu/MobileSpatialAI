@@ -143,3 +143,30 @@ def test_lidar_depth_on_grid_upsamples_and_drops_edges():
     assert (lv.depth_std[valid] == 0).all() and (lv.depth_std[~valid] == 1).all()
     assert (lv.alpha[valid] == 1).all() and (lv.alpha[~valid] == 0.5).all()
     assert (lv.peak == 1).all()
+
+
+def test_blur_weights_use_running_median():
+    from recon3d.recon.lidar_losses import blur_weights
+
+    s = np.full(50, 10.0)
+    s[25:] = 1.0  # a dull wall section: low but uniform, not blurred
+    s[10] = 4.0   # one smeared frame among sharp neighbours
+    w = blur_weights(s, 0.8, window=5)
+    assert w[10] == 0.5 and np.allclose(np.delete(w, 10), 1.0)
+
+
+def test_normal_loss_zero_for_matching_plane_and_positive_when_tilted():
+    from recon3d.recon.lidar_losses import depth_normals_t, normal_loss
+
+    K = torch.tensor([[25.0, 0, 15.0], [0, 25.0, 10.0], [0, 0, 1]])
+    v, u = torch.meshgrid(torch.arange(20.0), torch.arange(30.0), indexing="ij")
+    flat = torch.full((20, 30), 2.0)
+    tilted = 2.0 / (1.0 - 0.5 * (u - 15.0) / 25.0)
+    n, ok = depth_normals_t(flat, K)
+    assert ok[1:-1, 1:-1].all() and torch.allclose(n[10, 15], torch.tensor([0.0, 0.0, -1.0]))
+    conf = torch.ones(20, 30)
+    assert float(normal_loss(flat, n, ok, conf, K)) < 1e-6
+    assert float(normal_loss(tilted, n, ok, conf, K)) > 0.05
+    d = tilted.clone().requires_grad_(True)
+    normal_loss(d, n, ok, conf, K).backward()
+    assert d.grad is not None and torch.isfinite(d.grad).all()

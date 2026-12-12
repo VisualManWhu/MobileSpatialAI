@@ -643,6 +643,16 @@ def train(
     gen = torch.Generator().manual_seed(0)
     t_start = time.monotonic()
     use_depth = profile.depth_lambda > 0
+    # Motion-blur photometric weights and sensor normals for the normal-consistency term (LiDAR options).
+    photo_w = None
+    if profile.blur_weight_rel > 0:
+        from recon3d.recon.lidar_losses import blur_weights, frame_sharpness
+
+        photo_w = blur_weights(frame_sharpness(images), profile.blur_weight_rel)
+        log.info("运动模糊降权：%d/%d 帧权重 < 1，%d 帧 < 0.5（阈值 %.2f × 中位清晰度）",
+                 int((photo_w < 1).sum()), n_img, int((photo_w < 0.5).sum()), profile.blur_weight_rel)
+    sensor_normals: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    normal_used = 0
     # Pose refinement starts with densification, once the initial cloud has settled.
     pose: PoseRefine | None = None
     pose_opt = None
@@ -704,6 +714,8 @@ def train(
         l1 = (img - gt).abs().mean()
         ssim_v = ssim(img.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2), window)
         loss = (1.0 - SSIM_LAMBDA) * l1 + SSIM_LAMBDA * (1.0 - ssim_v)
+        if photo_w is not None:
+            loss = loss * float(photo_w[i])
         if depth_ok[i]:
             if depth_vms[i] is not None:
                 dvm = depth_vms[i]
@@ -720,6 +732,18 @@ def train(
                 depth_used[i] = True
             else:
                 _warn_skip(i, "没有可用的深度像素（置信度全为 0）")
+            if profile.normal_lambda > 0 and depth_vms[i] is None:
+                from recon3d.recon.lidar_losses import depth_normals_t, normal_loss
+
+                dh, dw = ts.depths[i].shape[-2:]
+                dK = _depth_K(ts, i, H, W).to(device).float()
+                if i not in sensor_normals:
+                    sensor_normals[i] = depth_normals_t(ts.depths[i].to(device).float(), dK)
+                pooled = F.avg_pool2d(pred[None], kernel_size=(H // dh, W // dw))[0, 0]
+                nl = normal_loss(pooled, *sensor_normals[i], ts.confs[i].to(device), dK)
+                if nl is not None:
+                    loss = loss + profile.normal_lambda * nl
+                    normal_used += 1
         if pose is not None:
             loss = loss + POSE_REG * pose.reg()
         if color is not None and profile.appearance_reg:
@@ -785,6 +809,8 @@ def train(
             "深度约束用于 %d/%d 个有深度的帧（其中 %d 帧按深度自身位姿单独渲染）",
             sum(depth_used), sum(has_depth), n_depth_view,
         )
+    if profile.normal_lambda > 0:
+        log.info("法向一致性约束：%d/%d 步（权重 %.3f）", normal_used, iters, profile.normal_lambda)
     if mono is not None:
         log.info("单目深度约束：%d/%d 步有可用图块（权重 %.3f → %.3f，%d px 图块）", mono_used, iters, profile.mono_lambda, profile.mono_lambda_end, profile.mono_patch)
     if use_contrib:

@@ -41,6 +41,13 @@ class Profile:
     carve_dist_m: float = 0.05
     carve_min_votes: int = 2
     carve_frames: int = 200
+    # Motion-blur frame weights (recon/lidar_losses.py), opt-in (0 = off): frames whose Laplacian-variance
+    # sharpness is below blur_weight_rel x the running median of the 21 neighbouring frames get a photometric
+    # weight falling linearly to 0; their depth loss keeps full weight.
+    blur_weight_rel: float = 0.0
+    # Normal consistency between the rendered depth and the sensor depth (recon/lidar_losses.py), opt-in
+    # (0 = off); needs depth_lambda > 0 frames (same pooled depth render).
+    normal_lambda: float = 0.0
     # Pose refinement is opt-in (0 = off): on the office capture it lost 2.2 dB PSNR, removed fewer floaters
     # and cost +50% time (docs/acceptance/phase1.md section 5).
     pose_lr: float = 0.0

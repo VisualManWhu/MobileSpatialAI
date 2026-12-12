@@ -251,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--carve-min-votes", type=int, default=None, help="自由空间剔除：最少视角数")
     ap.add_argument("--carve-frames", type=int, default=None, help="自由空间剔除：参与投票的深度帧数")
     ap.add_argument("--mono-where-no-depth", type=int, default=None, choices=[0, 1], help="单目先验只用于无有效深度的像素（1 开 0 关）")
+    ap.add_argument("--blur-weight-rel", type=float, default=None, help="运动模糊降权：低于该倍数×中位清晰度的帧光度权重线性降到 0（0 关闭）")
+    ap.add_argument("--normal-lambda", type=float, default=None, help="渲染深度法向与传感器深度法向的一致性损失权重（0 关闭）")
     ap.add_argument("--dump-pruned", action="store_true", help="把贡献度剪枝和离群点滤波移除的高斯写入 pruned.ply（需 --train）")
     args = ap.parse_args(argv)
 
@@ -288,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
             ("carve_min_votes", args.carve_min_votes),
             ("carve_frames", args.carve_frames),
             ("mono_where_no_depth", None if args.mono_where_no_depth is None else bool(args.mono_where_no_depth)),
+            ("blur_weight_rel", args.blur_weight_rel),
+            ("normal_lambda", args.normal_lambda),
         )
         if v is not None
     }
