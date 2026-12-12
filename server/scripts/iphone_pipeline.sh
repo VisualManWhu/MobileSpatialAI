@@ -4,7 +4,7 @@
 #   1. convert to a capture package (depth_kind lidar, 1536x1152, median intrinsics, video offset auto)
 #   2. train, precise mode, server profile; LiDAR captures get config.LIDAR_OVERRIDES automatically
 #   3. object recognition step 1 (v3.1)
-#   4. step 2: 600 frames, concepts + "small object", rules v43
+#   4. step 2: 600 frames, concepts + "small object", rules v44 (observation cache kept for --post-only reruns)
 #   5. SPZ export with SH degree 3 (for the web viewer's ?sh=)
 # Needs ffmpeg on PATH (or a stand-in), the server venv, and the vision sidecar environment.
 set -euo pipefail
@@ -24,9 +24,9 @@ grep -E "PSNR|floater|训练用时" "$WORK/train.log" || true
 log "3/5 objects step 1"
 "$PY" "$HERE/scripts/run_objects_job.py" "$S" > "$WORK/objects1.log" 2>&1
 tail -n 1 "$WORK/objects1.log"
-log "4/5 objects step 2 (v43)"
-"$PY" "$HERE/scripts/objects_second_pass.py" "$S" "$WORK/objects_v43" --frames 600 --rules v43 > "$WORK/objects2.log" 2>&1
+log "4/5 objects step 2 (v44)"
+"$PY" "$HERE/scripts/objects_second_pass.py" "$S" "$WORK/objects_v44" --frames 600 --rules v44 --cache "$WORK/pass2_cache.pkl" > "$WORK/objects2.log" 2>&1
 grep -E "accepted|wrote|box fixes" "$WORK/objects2.log" || true
 log "5/5 SPZ export"
 "$PY" "$HERE/scripts/export_spz.py" "$S/scene.ply" "$S/scene_sh3.spz" 3
-log "done in $(( ($(date +%s) - t0) / 60 )) min: scene $S, objects $WORK/objects_v43/objects"
+log "done in $(( ($(date +%s) - t0) / 60 )) min: scene $S, objects $WORK/objects_v44/objects"
