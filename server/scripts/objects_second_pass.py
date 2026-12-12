@@ -199,6 +199,152 @@ def fix_boxes(obj_dir: Path, pos: np.ndarray, prev: np.ndarray, max1: int) -> li
     return log
 
 
+PLANT_GROUP = {"plant", "potted plant"}
+SEAT_GROUP = {"sofa", "armchair", "coffee table", "stool", "bench"}
+SOFA_PROMPT = (
+    "这几张照片里，红框标出的是同一片区域（长约 {l:.1f} 米、宽约 {w:.1f} 米）。框里是一张完整的沙发（包括 L 型、转角沙发），"
+    "还是几件独立的家具（比如扶手椅、茶几、凳子）？只回答「一张沙发」或「几件家具」。"
+)
+
+
+def _project_box(lo, hi, w2c, f, W, H):
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    q = corners @ w2c[:3, :3].T + w2c[:3, 3]
+    if (q[:, 2] <= 0.2).any():
+        return None
+    u = f.fx * q[:, 0] / q[:, 2] + f.cx
+    v = f.fy * q[:, 1] / q[:, 2] + f.cy
+    x0, y0, x1, y1 = u.min(), v.min(), u.max(), v.max()
+    vis = (min(x1, W) - max(x0, 0)) * (min(y1, H) - max(y0, 0)) / max((x1 - x0) * (y1 - y0), 1e-9)
+    if x1 <= 0 or y1 <= 0 or x0 >= W or y0 >= H or vis < 0.85:
+        return None
+    return float(x0), float(y0), float(x1), float(y1)
+
+
+def composite_fix(obj_dir: Path, pos: np.ndarray, cap, c2w_all: np.ndarray, client, tmp: Path) -> list[dict]:
+    """Amorphous / composite objects (reviewed 1811 scene: plants cut into pieces, an L-shaped sofa split into
+    an 'armchair' and a 'coffee table'). Ids kept.
+    1. Flat 'plant' (longest side > 0.5 m, thinner than 0.1 m): a picture or a reflection -> removed.
+    2. Plant pieces whose boxes touch (gap < 0.1 m) -> merged into the one seen in more views.
+    3. Seating pieces (sofa / armchair / coffee table / stool / bench) touching each other (gap < 0.15 m) whose
+       union is longer than 1.2 m and lower than 1.1 m: the VLM sees the union boxed on up to 4 frames and is
+       asked whether it is one sofa; if so they merge into one sofa."""
+    from PIL import ImageDraw
+
+    doc = json.loads((obj_dir / "objects.json").read_text())
+    ids = np.fromfile(obj_dir / "objects.bin", "<u2").copy()
+    log: list[dict] = []
+    W, H = cap.manifest.image_width, cap.manifest.image_height
+
+    def lwh(p):
+        xz = p[:, [0, 2]] - p[:, [0, 2]].mean(0)
+        _, _, vt = np.linalg.svd(xz, full_matrices=False)
+        pr = xz @ vt.T
+        e = np.percentile(pr, 98, 0) - np.percentile(pr, 2, 0)
+        return [float(max(e)), float(min(e)), float(np.percentile(p[:, 1], 98) - np.percentile(p[:, 1], 2))]
+
+    def gap(x, y):
+        return max(0.0, float(max(np.subtract(x["bbox"]["min"], y["bbox"]["max"]).max(), np.subtract(y["bbox"]["min"], x["bbox"]["max"]).max())))
+
+    def merge(keep_o, drops, label=None):
+        for d in drops:
+            ids[ids == d["id"]] = keep_o["id"]
+            keep_o["views"] = int(keep_o.get("views", 0) + d.get("views", 0))
+            keep_o["bbox"] = {"min": [float(x) for x in np.minimum(keep_o["bbox"]["min"], d["bbox"]["min"])],
+                              "max": [float(x) for x in np.maximum(keep_o["bbox"]["max"], d["bbox"]["max"])]}
+            (obj_dir / "thumbs" / f"{d['id']}.jpg").unlink(missing_ok=True)
+        q = pos[ids == keep_o["id"]]
+        if len(q) >= 10:
+            keep_o["center"] = [float(x) for x in q.mean(0)]
+            keep_o["size"] = lwh(q)
+        keep_o["gaussian_count"] = int(len(q))
+        if label:
+            keep_o["label"], keep_o["label_zh"], keep_o["level"] = label[0], label[1], "furniture"
+
+    objs = [o for o in doc["objects"]]
+    keep = []
+    for o in objs:
+        if o.get("level") != "structure" and o["label"] in PLANT_GROUP and max(o["size"]) > 0.5 and sorted(o["size"][:2])[0] < 0.1:
+            ids[ids == o["id"]] = 0
+            log.append({"id": o["id"], "label": o["label"], "fix": "flat_plant_removed"})
+            continue
+        keep.append(o)
+    objs = keep
+    changed = True
+    while changed:
+        changed = False
+        for x in objs:
+            if x.get("level") == "structure" or x["label"] not in PLANT_GROUP:
+                continue
+            y = next((y for y in objs if y is not x and y.get("level") != "structure" and y["label"] in PLANT_GROUP and gap(x, y) < 0.1), None)
+            if y is None:
+                continue
+            k, d = (x, y) if x.get("views", 0) >= y.get("views", 0) else (y, x)
+            merge(k, [d])
+            objs.remove(d)
+            log.append({"id": d["id"], "label": d["label"], "fix": "plant_merged_into", "into": k["id"]})
+            changed = True
+            break
+    # seating groups: connected components of touching seating pieces
+    seats = [o for o in objs if o.get("level") != "structure" and o["label"] in SEAT_GROUP]
+    seen: set[int] = set()
+    for o in seats:
+        if o["id"] in seen:
+            continue
+        comp, stack = [], [o]
+        while stack:
+            c = stack.pop()
+            if c["id"] in seen:
+                continue
+            seen.add(c["id"])
+            comp.append(c)
+            stack += [s_ for s_ in seats if s_["id"] not in seen and gap(c, s_) < 0.15]
+        if len(comp) < 2:
+            continue
+        lo = np.min([c["bbox"]["min"] for c in comp], 0); hi = np.max([c["bbox"]["max"] for c in comp], 0)
+        ext = hi - lo
+        if max(ext[0], ext[2]) < 1.2 or ext[1] > 1.1:
+            continue
+        views = []
+        for i in range(0, len(cap.frames), 3):
+            f = cap.frames[i]
+            b = _project_box(lo, hi, np.linalg.inv(c2w_all[i]), f, W, H)
+            if b is not None:
+                views.append(((b[2] - b[0]) * (b[3] - b[1]), i, b))
+        views.sort(reverse=True)
+        picks, used = [], []
+        for area, i, b in views:
+            if all(abs(i - j) > 40 for j in used):
+                picks.append((i, b)); used.append(i)
+            if len(picks) == 4:
+                break
+        if not picks:
+            continue
+        crops = []
+        for i, b in picks:
+            with Image.open(cap.root / cap.frames[i].image) as im:
+                im = im.convert("RGB")
+                ImageDraw.Draw(im).rectangle(b, outline=(255, 0, 0), width=5)
+                crops.append(crop(im, b, 0.25))
+        gp = tmp / f"sofa_{o['id']}.jpg"
+        grid(crops).save(gp, quality=90)
+        ans = client.ask(gp, SOFA_PROMPT.format(l=max(ext[0], ext[2]), w=min(ext[0], ext[2]))).strip(_STRIP)
+        members = [c["id"] for c in comp]
+        if "一张沙发" in ans:
+            k = max(comp, key=lambda c: c.get("views", 0))
+            rest = [c for c in comp if c is not k]
+            merge(k, rest, ("sofa", "沙发"))
+            for d in rest:
+                objs.remove(d)
+            log.append({"id": k["id"], "fix": "sofa_group_merged", "members": members, "vlm": ans})
+        else:
+            log.append({"id": o["id"], "fix": "sofa_group_kept", "members": members, "vlm": ans})
+    doc["objects"] = objs
+    (obj_dir / "objects.json").write_text(json.dumps(doc, ensure_ascii=False))
+    ids.astype("<u2").tofile(obj_dir / "objects.bin")
+    return log
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("job_dir", type=Path)
@@ -206,10 +352,17 @@ def main() -> None:
     ap.add_argument("--frames", type=int, default=600)
     ap.add_argument("--agnostic", nargs="*", default=["small object"])
     ap.add_argument("--threshold", type=float, default=0.5)
-    ap.add_argument("--rules", choices=["v4", "v41", "v43"], default="v43",
-                    help="v43 (default, reviewed 12-05 office): step-1 R1/R2, lamp height, duplicates, structure "
+    ap.add_argument("--rules", choices=["v4", "v41", "v43", "v44"], default="v44",
+                    help="v44 (default): v43 plus plant fragment merging / flat-plant removal and the sofa-group VLM "
+                         "check (splitting over-sized candidates per concept was tried for an L-shaped sofa and dropped: "
+                         "1811 scene, 11 reviewed-right objects lost, 42 unreviewed fragments added, sofa still missing); v43 (reviewed 12-05 office): step-1 R1/R2, lamp height, duplicates, structure "
                          "claiming, then robust boxes and same-object merging; v41: v43 without the box step plus "
                          "the confusable-label VLM check; v4: none")
+    ap.add_argument("--cache", help="pickle of the masks / observations stage: written after a full run, read instead of "
+                                     "running SAM 3 again when it exists (for tuning the later stages)")
+    ap.add_argument("--post-only", action="store_true",
+                    help="skip SAM 3 / candidates: copy job_dir/objects to out_dir/objects and run only the v44 "
+                         "composite steps (plants, sofa groups) on it")
     a = ap.parse_args()
     t_all = time.monotonic()
     job, out = a.job_dir, a.out_dir
@@ -232,7 +385,7 @@ def main() -> None:
     spos = spl["pos"].astype(np.float64)
     assert len(spos) == len(ids1)
     removed1 = []
-    if a.rules in ("v41", "v43"):
+    if a.rules in ("v41", "v43", "v44"):
         # R1 / R2 (reviewed 12-05 office: 6 of 14 wrong objects, 0 of 45 right ones): a monitor / tv on the
         # floor, or thicker than 0.3 m and seen in fewer than 20 views, is not a screen.
         keep1 = []
@@ -292,98 +445,123 @@ def main() -> None:
         client = VisionClient()
         free_gb = client.load(Path(ck), prof.objects_vlm, prof.objects_vlm_4bit)
         say(f"vision sidecar up ({free_gb:.1f} GB free)")
-        km_c = run_masks(client, frames, Path(td) / "c", vocab.concepts(), threshold=a.threshold)
-        timings["masks_concepts_s"] = round(time.monotonic() - t0, 1)
-        t1 = time.monotonic()
-        km_a = {p: run_masks(client, frames, Path(td) / ("a_" + p.replace(" ", "_")), [p], threshold=a.threshold) for p in a.agnostic}
-        timings["masks_agnostic_s"] = round(time.monotonic() - t1, 1)
-        say(f"masks: {len(frames)} frames, {sum(len(k.infos) for k in km_c)} concept masks, "
-            + ", ".join(f"{sum(len(k.infos) for k in v)} '{p}'" for p, v in km_a.items()))
+        if a.post_only:
+            if (out / "objects").exists():
+                shutil.rmtree(out / "objects")
+            shutil.copytree(job / "objects", out / "objects")
+            comp = composite_fix(out / "objects", spos, cap, c2w_all, client, Path(td))
+            (out / "composite_fixes.json").write_text(json.dumps(comp, ensure_ascii=False, indent=1))
+            say(f"post-only composite fixes: {comp}")
+            return
+        cache = Path(a.cache) if a.cache else None
+        if cache is not None and cache.is_file():
+            import pickle
 
-        t1 = time.monotonic()
-        splats = load_ply(job / "scene.ply", "cuda")
-        params = {k: getattr(splats, k) for k in ("means", "quats", "scales", "opacities", "sh0", "shN")}
-        obs: list[dict] = []  # new-candidate observations
-        votes1: dict[int, Counter] = defaultdict(Counter)
-        views1: dict[int, set] = defaultdict(set)
-        conflicts: list[dict] = []
-        n_struct = n_occ = n_small = 0
-        frame_depth: dict[int, tuple] = {}
-        for k, i in enumerate(fidx):
-            lh, lw = km_c[k].labels.shape
-            sx, sy = lw / W, lh / H
-            fr = cap.frames[i]
-            K = torch.tensor([[fr.fx * sx, 0, fr.cx * sx], [0, fr.fy * sy, fr.cy * sy], [0, 0, 1]], dtype=torch.float32, device="cuda")
-            vm = torch.linalg.inv(torch.from_numpy(c2w_all[i]).float().cuda())[None]
-            with torch.no_grad():
-                ed = _rasterize(params, vm, K[None], lw, lh, 0, "ED")[0][0, ..., 0].cpu().numpy()
-            # LiDAR at the label grid (nearest)
-            lid = None
-            if fr.depth is not None:
-                with Image.open(cap.root / fr.depth) as im:
-                    d = np.asarray(im, dtype=np.float32) / 1000.0
-                dh, dw = d.shape
-                vs = np.minimum(((np.arange(lh) + 0.5) * dh / lh).astype(int), dh - 1)
-                us = np.minimum(((np.arange(lw) + 0.5) * dw / lw).astype(int), dw - 1)
-                lid = d[vs][:, us]
-            ok = ed > 0.1
-            pad = np.pad(ed, 1, mode="edge")
-            jump = np.max(np.abs(np.stack([pad[1:-1, 2:], pad[1:-1, :-2], pad[2:, 1:-1], pad[:-2, 1:-1]]) - ed), 0)
-            ok &= jump <= EDGE_REL * ed
-            if lid is not None:
-                ok &= ~((lid > 0) & (np.abs(lid - ed) > LIDAR_TOL_M))
-            Kn = K.cpu().numpy()
-            frame_depth[k] = (ed, Kn, lh, lw)
-            vv, uu = np.mgrid[0:lh, 0:lw]
-            for src, km in [("concept", km_c[k])] + [(p, v[k]) for p, v in km_a.items()]:
-                for m in km.infos:
-                    mk = km.labels == m.id
-                    if mk.sum() < 4:
-                        continue
-                    # Shrink by one label cell (boundary cells mix two surfaces) unless that leaves too little:
-                    # small items are only a few cells at the label resolution.
-                    er = mk & np.roll(mk, 1, 0) & np.roll(mk, -1, 0) & np.roll(mk, 1, 1) & np.roll(mk, -1, 1)
-                    if er.sum() < 6:
-                        er = mk
-                    sel = er & ok
-                    if sel.sum() < 3:
-                        sel = er & (ed > 0.1)  # keep the depth-jump cells of tiny masks
-                    if sel.sum() < 3:
-                        n_small += 1
-                        continue
-                    z = ed[sel].astype(np.float64)
-                    x = (uu[sel] + 0.5 - Kn[0, 2]) / Kn[0, 0] * z
-                    y = (vv[sel] + 0.5 - Kn[1, 2]) / Kn[1, 1] * z
-                    pw = np.stack([x, y, z], 1) @ c2w_all[i][:3, :3].T + c2w_all[i][:3, 3]
-                    keys = np.unique(keys_of(pw))
-                    hit = lookup(keys)
-                    concepts = {c: s for c, s in m.concepts.items()} if src == "concept" else {}
-                    nz = hit[hit > 0]
-                    if len(nz):
-                        top, cnt = Counter(nz.tolist()).most_common(1)[0]
-                    else:
-                        top, cnt = 0, 0
-                    if top and cnt >= OWN_FRAC * len(keys):
-                        if is_struct.get(top):
-                            n_struct += 1
+            with open(cache, "rb") as fh:
+                st = pickle.load(fh)
+            obs, votes1, views1, conflicts, frame_depth = st["obs"], st["votes1"], st["views1"], st["conflicts"], st["frame_depth"]
+            n_struct, n_occ, n_small = st["counts"]
+            timings.update(st["timings"])
+            say(f"loaded masks / observations from {cache}: {len(obs)} new observations")
+        else:
+            km_c = run_masks(client, frames, Path(td) / "c", vocab.concepts(), threshold=a.threshold)
+            timings["masks_concepts_s"] = round(time.monotonic() - t0, 1)
+            t1 = time.monotonic()
+            km_a = {p: run_masks(client, frames, Path(td) / ("a_" + p.replace(" ", "_")), [p], threshold=a.threshold) for p in a.agnostic}
+            timings["masks_agnostic_s"] = round(time.monotonic() - t1, 1)
+            say(f"masks: {len(frames)} frames, {sum(len(k.infos) for k in km_c)} concept masks, "
+                + ", ".join(f"{sum(len(k.infos) for k in v)} '{p}'" for p, v in km_a.items()))
+
+            t1 = time.monotonic()
+            splats = load_ply(job / "scene.ply", "cuda")
+            params = {k: getattr(splats, k) for k in ("means", "quats", "scales", "opacities", "sh0", "shN")}
+            obs: list[dict] = []  # new-candidate observations
+            votes1: dict[int, Counter] = defaultdict(Counter)
+            views1: dict[int, set] = defaultdict(set)
+            conflicts: list[dict] = []
+            n_struct = n_occ = n_small = 0
+            frame_depth: dict[int, tuple] = {}
+            for k, i in enumerate(fidx):
+                lh, lw = km_c[k].labels.shape
+                sx, sy = lw / W, lh / H
+                fr = cap.frames[i]
+                K = torch.tensor([[fr.fx * sx, 0, fr.cx * sx], [0, fr.fy * sy, fr.cy * sy], [0, 0, 1]], dtype=torch.float32, device="cuda")
+                vm = torch.linalg.inv(torch.from_numpy(c2w_all[i]).float().cuda())[None]
+                with torch.no_grad():
+                    ed = _rasterize(params, vm, K[None], lw, lh, 0, "ED")[0][0, ..., 0].cpu().numpy()
+                # LiDAR at the label grid (nearest)
+                lid = None
+                if fr.depth is not None:
+                    with Image.open(cap.root / fr.depth) as im:
+                        d = np.asarray(im, dtype=np.float32) / 1000.0
+                    dh, dw = d.shape
+                    vs = np.minimum(((np.arange(lh) + 0.5) * dh / lh).astype(int), dh - 1)
+                    us = np.minimum(((np.arange(lw) + 0.5) * dw / lw).astype(int), dw - 1)
+                    lid = d[vs][:, us]
+                ok = ed > 0.1
+                pad = np.pad(ed, 1, mode="edge")
+                jump = np.max(np.abs(np.stack([pad[1:-1, 2:], pad[1:-1, :-2], pad[2:, 1:-1], pad[:-2, 1:-1]]) - ed), 0)
+                ok &= jump <= EDGE_REL * ed
+                if lid is not None:
+                    ok &= ~((lid > 0) & (np.abs(lid - ed) > LIDAR_TOL_M))
+                Kn = K.cpu().numpy()
+                frame_depth[k] = (ed, Kn, lh, lw)
+                vv, uu = np.mgrid[0:lh, 0:lw]
+                for src, km in [("concept", km_c[k])] + [(p, v[k]) for p, v in km_a.items()]:
+                    for m in km.infos:
+                        mk = km.labels == m.id
+                        if mk.sum() < 4:
                             continue
-                        views1[top].add(int(i))
-                        for c in concepts:
-                            ents = [e.en for e in vocab.entries_for_concept(c)]
-                            votes1[top][c] += 1
-                            if by_id[top]["label"] not in ents:
-                                syn = {by_id[top]["label"], c} in ({"monitor", "tv"}, {"table", "desk"})
-                                conflicts.append({"object": top, "label": by_id[top]["label"], "frame": int(i), "concept": c, "synonym": syn})
-                        continue
-                    free = keys[hit == 0]
-                    if len(free) < FREE_FRAC * len(keys):
-                        n_occ += 1
-                        continue
-                    obs.append({"frame": int(i), "k": k, "src": src, "concepts": concepts, "keys": free,
-                                "box": tuple(float(v) for v in m.box), "area": int(m.area)})
-        timings["backproject_s"] = round(time.monotonic() - t1, 1)
-        say(f"masks -> {sum(len(v) for v in views1.values())} extra views of step-1 objects, {len(conflicts)} conflicting votes, "
-            f"{n_struct} on structure, {n_occ} on occupied voxels, {n_small} too small, {len(obs)} new observations")
+                        # Shrink by one label cell (boundary cells mix two surfaces) unless that leaves too little:
+                        # small items are only a few cells at the label resolution.
+                        er = mk & np.roll(mk, 1, 0) & np.roll(mk, -1, 0) & np.roll(mk, 1, 1) & np.roll(mk, -1, 1)
+                        if er.sum() < 6:
+                            er = mk
+                        sel = er & ok
+                        if sel.sum() < 3:
+                            sel = er & (ed > 0.1)  # keep the depth-jump cells of tiny masks
+                        if sel.sum() < 3:
+                            n_small += 1
+                            continue
+                        z = ed[sel].astype(np.float64)
+                        x = (uu[sel] + 0.5 - Kn[0, 2]) / Kn[0, 0] * z
+                        y = (vv[sel] + 0.5 - Kn[1, 2]) / Kn[1, 1] * z
+                        pw = np.stack([x, y, z], 1) @ c2w_all[i][:3, :3].T + c2w_all[i][:3, 3]
+                        keys = np.unique(keys_of(pw))
+                        hit = lookup(keys)
+                        concepts = {c: s for c, s in m.concepts.items()} if src == "concept" else {}
+                        nz = hit[hit > 0]
+                        if len(nz):
+                            top, cnt = Counter(nz.tolist()).most_common(1)[0]
+                        else:
+                            top, cnt = 0, 0
+                        if top and cnt >= OWN_FRAC * len(keys):
+                            if is_struct.get(top):
+                                n_struct += 1
+                                continue
+                            views1[top].add(int(i))
+                            for c in concepts:
+                                ents = [e.en for e in vocab.entries_for_concept(c)]
+                                votes1[top][c] += 1
+                                if by_id[top]["label"] not in ents:
+                                    syn = {by_id[top]["label"], c} in ({"monitor", "tv"}, {"table", "desk"})
+                                    conflicts.append({"object": top, "label": by_id[top]["label"], "frame": int(i), "concept": c, "synonym": syn})
+                            continue
+                        free = keys[hit == 0]
+                        if len(free) < FREE_FRAC * len(keys):
+                            n_occ += 1
+                            continue
+                        obs.append({"frame": int(i), "k": k, "src": src, "concepts": concepts, "keys": free,
+                                    "box": tuple(float(v) for v in m.box), "area": int(m.area)})
+            timings["backproject_s"] = round(time.monotonic() - t1, 1)
+            say(f"masks -> {sum(len(v) for v in views1.values())} extra views of step-1 objects, {len(conflicts)} conflicting votes, "
+                f"{n_struct} on structure, {n_occ} on occupied voxels, {n_small} too small, {len(obs)} new observations")
+            if cache is not None:
+                import pickle
+
+                with open(cache, "wb") as fh:
+                    pickle.dump({"obs": obs, "votes1": dict(votes1), "views1": dict(views1), "conflicts": conflicts,
+                                 "frame_depth": frame_depth, "counts": (n_struct, n_occ, n_small), "timings": dict(timings)}, fh)
 
         # ---- merge observations --------------------------------------------------------------
         t1 = time.monotonic()
@@ -520,7 +698,7 @@ def main() -> None:
                 continue
             level = "furniture" if max(l, w, h) > 0.6 else "item"
             accepted.append((c, en.lower(), zh, level, ans))
-        if a.rules in ("v41", "v43"):
+        if a.rules in ("v41", "v43", "v44"):
             ceil_y = (doc.get("structure") or {}).get("ceiling_y")
             checked = []
             for c, en, zh, level, ans in accepted:
@@ -575,7 +753,7 @@ def main() -> None:
             return float(inter / max(min(np.prod(a1 - a0), np.prod(b1 - b0)), 1e-12))
 
         for c, en, zh, level, ans in sorted(accepted, key=lambda t: np.prod(t[0]["bmax"] - t[0]["bmin"])):
-            if a.rules in ("v41", "v43"):
+            if a.rules in ("v41", "v43", "v44"):
                 dup = next((p for p in placed if (p["label"] == en or any({p["label"], en} <= s_ for s_ in SYNONYMS))
                             and overlap(c["bmin"], c["bmax"], p["bmin"], p["bmax"]) > DUP_OVERLAP), None)
                 if dup is not None:
@@ -583,7 +761,7 @@ def main() -> None:
                     continue
             near = np.isin(fk, dilate(c["keys"]))
             take = free_g[near]
-            if a.rules in ("v41", "v43"):
+            if a.rules in ("v41", "v43", "v44"):
                 # flat things on walls / ceiling (lamps, radiators, thermostats): their Gaussians went to structure
                 inbox = np.all((spos >= c["bmin"] - CLAIM_MARGIN_M) & (spos <= c["bmax"] + CLAIM_MARGIN_M), axis=1)
                 from_struct = np.nonzero(inbox & np.isin(ids2, struct_ids))[0]
@@ -609,9 +787,13 @@ def main() -> None:
                              "concept_votes": dict(c["concepts"].most_common(3)), "sources": dict(c["srcs"])})
         write_objects(out / "objects", job.name, len(fidx), ids2, recs, [], structure=doc.get("structure"))
         fixes = []
-        if a.rules == "v43":
+        if a.rules in ("v43", "v44"):
             fixes = fix_boxes(out / "objects", spos, pre_claim, max(o["id"] for o in objs1) if objs1 else 0)
             say(f"box fixes: {sum(f['fix'] == 'box' for f in fixes)} refitted, {sum(f['fix'] == 'merged_into' for f in fixes)} merged")
+        if a.rules == "v44":
+            comp = composite_fix(out / "objects", spos, cap, c2w_all, client, Path(td))
+            fixes += comp
+            say(f"composite fixes: {dict(Counter(f['fix'] for f in comp))}")
         rej_dir = out / "rejected"
         rej_dir.mkdir(exist_ok=True)
         rej_meta = []
