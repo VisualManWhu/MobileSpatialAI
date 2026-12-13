@@ -33,7 +33,7 @@
 
 - 一台 Mac，装好与 iPhone 系统版本匹配的 Xcode（App Store，约 10 GB）：
   - **Xcode 不能给比它新的 iOS 装 App**。先在手机"设置 → 通用 → 关于本机"里看 iOS 版本；
-  - iOS 26 需要 Xcode 26，Xcode 26 需要 macOS 15.6 或更新；
+  - iOS 26 需要 Xcode 26，Xcode 26 需要 macOS 15.6 或更新。我们的手机是 **iOS 26.5.2**，请装 App Store 上最新的 Xcode 26.x；如果连上手机后 Xcode 提示"不支持此 iOS 版本"或要下载设备支持文件，就是 Xcode 太旧，升级即可；
   - iOS 18 用 Xcode 16 即可；
 - 你的 Apple ID（免费账号即可）；
 - iPhone 16 Pro 和 USB-C 线。
@@ -45,7 +45,7 @@ Xcode 的下载和安装最费时间，最好请同事提前装好，并确认�
 任选一种：
 
 ```
-git clone -b iphone-lidar https://github.com/VisualManWhu/MobileSpatialAI.git
+git clone -b ios-app https://github.com/VisualManWhu/MobileSpatialAI.git
 cd MobileSpatialAI/ios
 ```
 
