@@ -1,0 +1,6 @@
+Recon3D.xcodeproj/
+.tools/
+Recon3DCore/.build/
+Recon3DCore/.swiftpm/
+xcuserdata/
+DerivedData/
