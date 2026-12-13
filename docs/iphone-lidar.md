@@ -73,3 +73,13 @@ RECON3D_SAM3_CKPT=<sam3.pt 路径> bash scripts/iphone_pipeline.sh <Stray 录制
 - `photo_consistency.py <capture.zip>[::poses_cv.npy]`：V6，彩色图和位姿是否配对正确。正常时平均灰度差约 9–13；错开一帧时 20 以上。
 - `lidar_metrics.py <capture.zip> <out.json> final=scene.ply::poses_cv.npy`：以 LiDAR 为参照的几何指标，包括渲染深度误差、floater 比例、完整度和平面厚度。
 - `eval_annotations.py <候选 objects.json> <已核对 objects.json> <标注 json>`：按 3D 位置把新物体表和用户核对过的表对齐，统计判对的物体是否还在、错的是否已去掉。
+
+## iOS 原生 App
+
+`ios/`：iPhone 上直接用 ARKit 拍摄，不再需要 Stray Scanner 和转换脚本。拍摄包与转换脚本的输出相同，在 b95 录制上逐帧比对过：
+
+- 1521 个关键帧；
+- 位姿、深度和置信度完全一致；
+- 内参相差 0.01 px。
+
+App 会自动上传，并下载重建结果和物体表。安装步骤见 `ios/README.md`。

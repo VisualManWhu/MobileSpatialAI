@@ -3,6 +3,7 @@
 //   r3d-pack pack <dump dir> <out.zip>        dump dir: frames.json + files (see below), every recorded frame
 //   r3d-pack upload <server> <capture.zip> [fast|precise]
 //   r3d-pack status <server> <job id>
+//   r3d-pack fetch <server> <job id> <dir>  downloads scene.splat / scene.spz / objects.zip and unpacks the objects
 //
 // frames.json: [{"t_ns": Int, "pose": [16 col-major, OpenGL world_from_camera], "fx","fy","cx","cy" (for the
 // JPEG), "image": "x.jpg", "depth": "x.u16" (little-endian mm, depth_w*depth_h) or null,
@@ -83,6 +84,26 @@ case "status":
     run {
         let s = try await ApiClient(base: base).job(args[3])
         print("\(s.state) \(s.progress) \(s.message) objects=\(s.objects?.state ?? "-") \(s.objects?.count ?? 0)")
+    }
+case "fetch":
+    guard args.count == 5, let base = ApiClient.baseURL(from: args[2]) else { fail("r3d-pack fetch <server> <job id> <dir>") }
+    let api = ApiClient(base: base)
+    let dir = URL(fileURLWithPath: args[4])
+    run {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for name in ["scene.splat", "scene.spz", "objects.zip"] {
+            let ok = try await api.download(args[3], name, to: dir.appendingPathComponent(name))
+            let size = (try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(name).path)[.size] as? NSNumber)?.intValue ?? 0
+            print("\(name): \(ok ? "\(size) bytes" : "404")")
+        }
+        let zip = try ZipReader(data: Data(contentsOf: dir.appendingPathComponent("objects.zip")))
+        try zip.extractAll(to: dir.appendingPathComponent("objects"))
+        let table = try ObjectsTable.parse(Data(contentsOf: dir.appendingPathComponent("objects/objects.json")))
+        let bin = try Data(contentsOf: dir.appendingPathComponent("objects/objects.bin"))
+        let splat = (try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("scene.splat").path)[.size] as! NSNumber).intValue
+        print("objects: \(table.objects.count) records (\(table.objects.filter { !$0.isStructure }.count) objects), objects.bin \(bin.count / 2) ids for \(splat / 32) splats")
+        print("first: \(table.sorted.prefix(5).map { "\($0.name)#\($0.id)" }.joined(separator: ", "))")
+        if let js = table.sorted.first?.flyToJS { print(js) }
     }
 default:
     fail("unknown command \(args[1])")
