@@ -557,3 +557,25 @@ def test_status_page_has_objects_column():
     from recon3d.api.status_page import HTML
 
     assert "<th>物体</th>" in HTML and "objects.zip" in HTML
+
+
+def test_scene_spz_download(tmp_path):
+    def pipe(d, m, p):
+        (d / "scene.splat").write_bytes(b"\x01" * 64)
+        (d / "scene.spz").write_bytes(b"\x02" * 32)
+
+    with _client(tmp_path, pipe) as c:
+        jid = c.post("/api/v1/jobs", files={"capture": ("c.zip", b"zip")}).json()["job_id"]
+        wait_until(lambda: c.get(f"/api/v1/jobs/{jid}").json()["state"] == "done")
+        r = c.get(f"/api/v1/jobs/{jid}/scene.spz")
+        assert r.status_code == 200 and r.content == b"\x02" * 32
+        assert c.get("/api/v1/jobs/nope/scene.spz").status_code == 404
+
+
+def test_scene_spz_missing_or_not_done(client, client_slow):
+    jid = client.post("/api/v1/jobs", files={"capture": ("c.zip", b"zip")}).json()["job_id"]
+    wait_until(lambda: client.get(f"/api/v1/jobs/{jid}").json()["state"] == "done")
+    r = client.get(f"/api/v1/jobs/{jid}/scene.spz")
+    assert r.status_code == 404 and r.json() == {"detail": "没有 SPZ 场景"}
+    jid2 = client_slow.post("/api/v1/jobs", files={"capture": ("c.zip", b"zip")}).json()["job_id"]
+    assert client_slow.get(f"/api/v1/jobs/{jid2}/scene.spz").status_code == 409

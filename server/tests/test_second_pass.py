@@ -1,17 +1,11 @@
-"""Pure parts of scripts/objects_second_pass.py (two-step recognition, step 2)."""
-import importlib.util
+"""Pure parts of recon3d/objects/second_pass.py (two-step recognition, step 2)."""
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-_P = Path(__file__).resolve().parents[1] / "scripts" / "objects_second_pass.py"
-_spec = importlib.util.spec_from_file_location("objects_second_pass", _P)
-sp = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = sp  # dataclasses look the module up
-_spec.loader.exec_module(sp)
+from recon3d.objects import second_pass as sp
 
 
 def test_voxel_keys_roundtrip_and_dilate():
@@ -121,3 +115,85 @@ def test_composite_fix_plants(tmp_path):
     assert {f["fix"] for f in log} == {"flat_plant_removed", "plant_merged_into"}
     assert (new_ids[:400] == 10).all() and (new_ids[400:] == 0).all()
     assert doc["objects"][0]["bbox"]["max"][0] == pytest.approx(0.8)
+
+
+def test_capture_is_lidar(tmp_path):
+    from tests.fixtures.make_capture import make_capture
+
+    lidar = make_capture(tmp_path, format_version=2, depth_kind="lidar", name="a.zip")
+    raw = make_capture(tmp_path, format_version=2, depth_kind="raw", name="b.zip")
+    none = make_capture(tmp_path, with_depth=False, name="c.zip")
+    assert sp.capture_is_lidar(lidar) and not sp.capture_is_lidar(raw) and not sp.capture_is_lidar(none)
+
+
+def test_run_two_step_routes_by_capture(tmp_path, monkeypatch):
+    import dataclasses
+
+    from recon3d.config import PROFILES
+    from tests.fixtures.make_capture import make_capture
+
+    calls = []
+
+    def step1(job_dir, profile, on_progress):
+        calls.append("step1")
+        on_progress(1.0, "s1")
+        (job_dir / "objects").mkdir(exist_ok=True)
+        return 5
+
+    def fake_pass(job, out, profile, **kw):
+        calls.append(("step2", kw["rules"], kw["n_frames"]))
+        kw["on_progress"](1.0)
+        (out / "objects").mkdir(parents=True)
+        (out / "objects" / "objects.json").write_text("{}")
+        (out / "objects.zip").write_bytes(b"z")
+        return 9
+
+    monkeypatch.setattr(sp, "run_second_pass", fake_pass)
+    prof = PROFILES["laptop"]
+    prog = []
+
+    job = tmp_path / "lidar"
+    job.mkdir()
+    make_capture(job, format_version=2, depth_kind="lidar").rename(job / "capture.zip")
+    assert sp.run_two_step(job, prof, lambda p, m=None: prog.append(p), step1) == 9
+    assert calls == ["step1", ("step2", "v44", 600)]
+    assert (job / "objects" / "objects.json").read_text() == "{}" and (job / "objects_step1").is_dir()
+    assert (job / "objects.zip").read_bytes() == b"z" and max(prog) == 1.0 and prog[0] <= 0.3
+
+    calls.clear()
+    job2 = tmp_path / "raw"
+    job2.mkdir()
+    make_capture(job2, format_version=2, depth_kind="raw").rename(job2 / "capture.zip")
+    assert sp.run_two_step(job2, prof, lambda p, m=None: None, step1) == 5 and calls == ["step1"]
+    calls.clear()
+    assert sp.run_two_step(job, dataclasses.replace(prof, objects_second_pass=False), lambda p, m=None: None, step1) == 5
+    assert calls == ["step1"]
+
+
+def test_export_spz_roundtrip(tmp_path):
+    import gzip
+    import struct
+
+    import torch
+
+    from recon3d.recon.export_spz import SPZ_MAGIC, export_spz
+    from recon3d.recon.export_splat import splat_order
+    from recon3d.recon.trainer import Splats
+
+    n = 50
+    g = torch.Generator().manual_seed(0)
+    s = Splats(means=torch.rand(n, 3, generator=g) * 4 - 2, scales=torch.rand(n, 3, generator=g) * -3,
+               quats=torch.randn(n, 4, generator=g), opacities=torch.randn(n, generator=g) * 3,
+               sh0=torch.randn(n, 1, 3, generator=g), shN=torch.randn(n, 15, 3, generator=g) * 0.2)
+    out = tmp_path / "s.spz"
+    k = export_spz(s, out)
+    order = splat_order(s)
+    assert k == len(order)
+    raw = gzip.decompress(out.read_bytes())
+    magic, ver, cnt, deg, fb, _, _ = struct.unpack("<IIIBBBB", raw[:16])
+    assert (magic, ver, cnt, deg, fb) == (SPZ_MAGIC, 2, k, 3, 12)
+    assert len(raw) == 16 + k * (9 + 1 + 3 + 3 + 3 + 45)
+    pos = np.frombuffer(raw[16:16 + 9 * k], np.uint8).reshape(k, 3, 3).astype(np.int64)
+    v = pos[..., 0] | (pos[..., 1] << 8) | (pos[..., 2] << 16)
+    v = np.where(v >= 1 << 23, v - (1 << 24), v) / 4096.0
+    assert np.abs(v - s.means.numpy()[order]).max() < 1e-3

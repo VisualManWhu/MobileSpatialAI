@@ -28,6 +28,7 @@ NOT_DONE = "任务尚未完成"
 TRAINING = "任务正在训练，完成后再删"
 UPLOAD_INCOMPLETE = "上传未完成"
 OBJECTS_ACTIVE = "正在识别"
+NO_SPZ = "没有 SPZ 场景"
 NO_OBJECTS = "没有物体表"
 NO_GPU = "无 GPU"
 
@@ -190,6 +191,17 @@ def create_app(store: JobStore, worker: Worker, profile: Profile) -> FastAPI:
         if s.state != "done" or not path.is_file():
             raise HTTPException(409, NOT_DONE)
         return FileResponse(path, media_type="application/octet-stream", filename="scene.splat")
+
+    @api.get("/jobs/{job_id}/scene.spz")
+    def get_spz(job_id: str):
+        """The scene with SH degree 3 (SPZ v2, same Gaussians and order as scene.splat); 404 for jobs without one."""
+        s = status_or_404(job_id)
+        path = store.job_dir(job_id) / "scene.spz"
+        if s.state != "done":
+            raise HTTPException(409, NOT_DONE)
+        if not path.is_file():
+            raise HTTPException(404, NO_SPZ)
+        return FileResponse(path, media_type="application/octet-stream", filename="scene.spz")
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def status_page():

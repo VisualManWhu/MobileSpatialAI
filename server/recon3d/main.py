@@ -20,7 +20,10 @@ def build_app(profile: Profile, data_dir: Path, max_upload_bytes: int = DEFAULT_
         return run_pipeline(job_dir, profile, on_progress, mode)
 
     def objects_pipeline(job_dir: Path, on_progress) -> int:
-        return run_objects(job_dir, profile, on_progress)
+        # LiDAR captures: step 1 then the two-step recognition's step 2 (profile.objects_second_pass)
+        from recon3d.objects.second_pass import run_two_step
+
+        return run_two_step(job_dir, profile, on_progress, run_objects)
 
     return create_app(store, Worker(store, pipeline, objects_pipeline), profile)
 

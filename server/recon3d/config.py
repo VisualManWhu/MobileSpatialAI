@@ -63,6 +63,12 @@ class Profile:
     objects_lidar_structure_band: bool = True
     objects_lidar_structure: bool = False
     objects_lidar_surface: bool = False
+    # Two-step recognition (objects/second_pass.py) after step 1, LiDAR captures only: SAM 3 on
+    # objects_second_pass_frames frames back-projected into a voxel vote; rules v44 (I0, 3 reviewed scenes:
+    # 82-96% right). Adds ~25 min to the objects job on the server profile.
+    objects_second_pass: bool = True
+    objects_second_pass_rules: str = "v44"
+    objects_second_pass_frames: int = 600
     # Pose refinement is opt-in (0 = off): on the office capture it lost 2.2 dB PSNR, removed fewer floaters
     # and cost +50% time (docs/acceptance/phase1.md section 5).
     pose_lr: float = 0.0

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gc
 import json
+import logging
 import os
 import shutil
 import sys
@@ -103,6 +104,12 @@ def _run(job_dir: Path, workdir: Path, profile: Profile, on_progress: OnProgress
     export_splat(splats, job_dir / "scene.splat")
     on_progress(0.95, None)
     export_ply(splats, job_dir / "scene.ply")
+    try:  # scene.spz: the same Gaussians with SH degree 3 (.splat has the base colour only); optional
+        from recon3d.recon.export_spz import export_spz
+
+        export_spz(splats, job_dir / "scene.spz", min(3, profile.sh_degree))
+    except Exception as e:  # noqa: BLE001 - the .splat is the job's product, the .spz an extra
+        logging.getLogger(__name__).warning("scene.spz export skipped: %s", e)
     on_progress(1.0, None)
     return note
 

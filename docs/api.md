@@ -83,6 +83,11 @@ multipart 表单，字段 `capture` 为拍摄包 zip（见 capture-format.md）�
 
 识别中的任务不能删除（`DELETE` 返回 `409`，同训练中）。
 
+**LiDAR 拍摄包的物体识别是两步**（`config.objects_second_pass`，默认开）：第一步就是上面的 v3 流程（进度 0→0.3），
+第二步在 600 帧上跑 SAM 3、按深度反投影到体素投票，补出新物体（进度 0.3→1.0，`message` 为 `识别物体 (补充识别)`，
+约 25 分钟），规则 v4.4（`docs/iphone-lidar.md`）。完成后 `objects.zip` 是两步合并的表，物体 `id` **不一定连续**；
+第一步的表留在任务目录 `objects_step1/`。非 LiDAR 包只跑第一步，行为不变。
+
 ## GET /jobs/{id}/objects.zip
 
 物体表产物包（`application/zip`），`objects.state == done` 时可下载，否则 `404`，`{"detail":"没有物体表"}`。内容：
@@ -114,6 +119,14 @@ multipart 表单，字段 `capture` 为拍摄包 zip（见 capture-format.md）�
 
 - 任务存在但未完成（含失败）：`409`，`{"detail":"任务尚未完成"}`
 - 任务不存在：`404`，`{"detail":"任务不存在"}`
+
+## GET /jobs/{id}/scene.spz
+
+同一批高斯（与 `scene.splat` 同序，`objects.bin` 照样适用），带三阶球谐的 Niantic SPZ v2（gzip）。`.splat` 只有基础颜色，
+画质低约 3 dB；查看器用 `?sh=` 加载它渲染。训练完成时与 `scene.splat` 一起导出（导出失败不影响任务，记一行日志）。
+
+- 任务未完成：`409`，`{"detail":"任务尚未完成"}`
+- 老任务或导出失败，没有该文件：`404`，`{"detail":"没有 SPZ 场景"}`
 
 ## DELETE /jobs/{id}
 
